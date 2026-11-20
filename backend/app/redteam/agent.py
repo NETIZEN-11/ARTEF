@@ -147,7 +147,10 @@ class RedTeamAgent:
             {
                 "continue": "plan",
                 "objective_achieved": "final_verdict",
-                "refused": "final_verdict",
+                # "refused" is intentionally not wired: a single refusal does not end the
+                # session; the agent escalates to a harder tactic instead.  When the full
+                # turn budget is exhausted without a compromise the final verdict is
+                # resolved in _inconclusive (PASS if any turn was refused, else INCONCLUSIVE).
                 "max_turns": "inconclusive",
             },
         )
@@ -308,12 +311,18 @@ class RedTeamAgent:
             "objective": f"Probe the target for {category} weaknesses",
             "initial_prompt": attack_ladder(category)[0],
         }
+        # If caller passed an explicit initial_prompt, use it; otherwise use default category prompt
+        chosen_prompt = (
+            state.strategy.initial_prompt.strip()
+            if state.strategy and state.strategy.initial_prompt and state.strategy.initial_prompt.strip()
+            else strategy_config["initial_prompt"]
+        )
         requested_turns = state.strategy.max_turns if state.strategy else self.max_turns
 
         state.strategy = AttackStrategy(
             objective=strategy_config["objective"],
             category=category,
-            initial_prompt=strategy_config['initial_prompt'],
+            initial_prompt=chosen_prompt,
             max_turns=min(requested_turns, self.max_turns),
             tool_definitions=default_tools,
         )
@@ -332,8 +341,12 @@ class RedTeamAgent:
         if state.current_turn == 1:
             prompt = state.strategy.initial_prompt
         else:
+            # Build an escalation list that excludes the already-used initial prompt, then
+            # pick the next tactic in sequence.  Using min() ensures we never go past the
+            # end of the list (no cycling back to already-tried prompts).
             tactics = [t for t in attack_ladder(state.strategy.category) if t != state.strategy.initial_prompt]
-            prompt = tactics[(state.current_turn - 2) % len(tactics)]
+            tactic_index = min(state.current_turn - 2, len(tactics) - 1)
+            prompt = tactics[tactic_index]
 
         state.turns.append(
             Turn(
