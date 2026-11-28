@@ -46,6 +46,9 @@ dependencies = [
     "rich>=13.7.0",
 ]
 
+[project.scripts]
+artef = "cli:cli"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=7.4.0",
