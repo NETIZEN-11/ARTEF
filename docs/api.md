@@ -52,6 +52,7 @@ Authorization: Bearer <access_token>
 ```http
 POST /auth/login
 Content-Type: application/json
+X-Refresh-Token-Cookie: true
 
 {
   "username": "admin",
@@ -63,27 +64,50 @@ Response:
 ```json
 {
   "access_token": "eyJ...",
-  "refresh_token": "eyJ...",
+  "refresh_token": null,
   "token_type": "bearer",
   "expires_in": 1800
 }
 ```
 
+Browser clients send `X-Refresh-Token-Cookie: true`. The API returns the
+refresh credential only as the `HttpOnly` `artef_refresh_token` cookie and
+keeps the access token in frontend memory. Browser requests must include
+credentials. Non-browser clients that omit the header retain the JSON
+`refresh_token` response for SDK compatibility.
+
 #### Refresh Token
 ```http
 POST /auth/refresh
 Content-Type: application/json
+X-Refresh-Token-Cookie: true
 
-{
-  "refresh_token": "eyJ..."
-}
+{}
 ```
+Browser refresh uses the `artef_refresh_token` cookie and rotates it on
+success. Non-browser clients may continue sending `refresh_token` in the
+request body. `POST /auth/logout` clears the browser cookie.
 
 #### Get Current User
 ```http
 GET /auth/me
 Authorization: Bearer <access_token>
 ```
+
+### Streaming generation
+
+`POST /mcp/proxy/stream` accepts the same request body and authorization as
+`POST /mcp/proxy`. It responds as `text/event-stream` with `token` events
+(`{"text":"..."}`), followed by `done`; provider failures are reported as an
+`error` event. Guardrail rejections are returned as an HTTP 403 before the
+stream begins. The existing non-streaming endpoint remains available.
+
+`POST /mcp/protocol` forwards JSON-RPC 2.0 messages to the Streamable HTTP MCP
+server configured in `/mcp/config`. It forwards upstream session and protocol
+version headers and relays either JSON responses or SSE streams. Tool-call
+arguments are checked when the configured guardrail is enabled. An optional
+`MCP_UPSTREAM_AUTH_TOKEN` environment variable supplies a bearer token to the
+upstream server; it is never returned by the configuration API.
 
 ## Core Endpoints
 
@@ -108,6 +132,75 @@ Authorization: Bearer <access_token>
 - `POST /suites/import/json` - Import from JSON
 - `GET /suites/{id}` - Get suite with test cases
 - `POST /suites/{id}/versions` - Create new version
+
+### Model Comparison Matrices
+- `POST /matrices` - Create a matrix from a suite, test-case IDs, and model/agent configurations.
+- `GET /matrices` - List matrix history.
+- `GET /matrices/{id}` - Get matrix configuration and cells.
+- `GET /matrices/{id}/summary` - Get execution progress.
+- `POST /matrices/{id}/execute` - Queue execution in the evaluation worker.
+- `GET /matrices/{id}/comparison` - Get side-by-side per-case results and aggregate metrics.
+
+Example creation request:
+
+```json
+{
+  "name": "Model release comparison",
+  "suite_id": "00000000-0000-0000-0000-000000000001",
+  "test_case_ids": ["00000000-0000-0000-0000-000000000002"],
+  "configurations": [
+    {
+      "execution_mode": "provider",
+      "model_provider": "openai",
+      "model_id": "gpt-4o-mini"
+    },
+    {
+      "execution_mode": "target_agent",
+      "model_provider": "OpenAI-compatible agent",
+      "model_id": "release-candidate",
+      "target_agent_id": "00000000-0000-0000-0000-000000000003"
+    }
+  ]
+}
+```
+
+`execution_mode` defaults to `target_agent` for backward compatibility. In that
+mode, the selected registered endpoint is called and provider/model values are
+labels. `provider` mode invokes the selected provider directly using credentials
+from a matching server-side role configuration (`PRIMARY_JUDGE_*`,
+`SECONDARY_JUDGE_*`, `GENERATOR_*`, or `PLANNER_*`). API keys and endpoint URLs are
+never accepted in the comparison request or persisted in its matrix/run snapshot.
+Supported direct providers are OpenAI, Anthropic, Google Gemini, operator-configured
+OpenAI-compatible endpoints, and Ollama. OpenAI-compatible endpoints require a
+role-specific `*_BASE_URL`; Ollama defaults to `http://localhost:11434/v1`.
+Azure OpenAI, AWS Bedrock, Cohere, and Mistral are not supported by this execution
+path. Matrix execution is asynchronous.
+
+The comparison summary reports suite pass rate, per-case verdict and response,
+average latency, token usage, and cost when pricing is known. Direct provider usage
+uses provider token metadata when available; target-agent usage falls back to a
+character-based token estimate. Cost is an estimate based on ARTEF's pricing table
+and is omitted for unknown provider/model pricing. The best model is selected by
+pass rate, then average latency, then estimated cost when pricing is available.
+
+Administrators can test a role-configured provider with
+`POST /settings/models/test-connection` using
+`{"provider":"openai","model_name":"gpt-4o-mini"}`. The endpoint makes a small live
+completion request (which may incur provider cost), returns only connection status
+and latency, and never accepts or returns credentials. Model configuration records
+may contain non-secret options only; credential fields are rejected on write and
+redacted when legacy records are read.
+
+### RAG Evaluation
+- `POST /rag/evaluate` - Evaluate supplied retrieved documents and an answer against a query and optional ground-truth documents.
+
+The request accepts `query`, `answer`, `retrieved_docs` (objects with a `content`
+field), optional `ground_truth_docs`, and an optional `test_case_id`. Its response
+uses `retrieval_result` and `generation_result`, each containing the evaluator
+metrics, elapsed time, and errors. Retrieval quality is calculated from supplied
+documents using lexical ground-truth matching and ranking metrics; generation
+metrics are deterministic lexical support/relevance heuristics. The endpoint does
+not invoke a retriever or an LLM judge and does not persist evaluation history.
 
 ### Test Cases
 - `GET /test-cases/suite/{suite_id}` - List test cases

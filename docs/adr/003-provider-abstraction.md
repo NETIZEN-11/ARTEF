@@ -168,9 +168,18 @@ async def score_endpoint(judge: BaseJudge = Depends(get_judge)):
 | Provider | Class | Features |
 |----------|-------|----------|
 | OpenAI | OpenAIProvider | Chat completions, JSON mode, streaming |
-| Anthropic | AnthropicProvider | Messages API, tool use |
-| Google | GoogleProvider | Vertex AI, Gemini |
-| Local | MockLLMProvider | Deterministic responses for testing |
+| Anthropic | AnthropicProvider | Messages API, streaming |
+| Google Gemini | GoogleGeminiProvider | `generateContent`, JSON response mode |
+| OpenAI-compatible | OpenAICompatibleProvider | Operator-configured chat-completions endpoints |
+| Ollama | OllamaProvider | Local OpenAI-compatible endpoint; pricing is reported as unknown |
+| Mock/local | MockLLMProvider | Deterministic responses for testing |
+
+Provider credentials are supplied through the existing role-specific environment
+variables (for example, `GENERATOR_API_KEY`); they are not stored in `model_configs`.
+For `openai_compatible`, the operator must set the role's `*_BASE_URL`. Ollama
+defaults to `http://localhost:11434/v1` and does not require an API key. Azure
+OpenAI, AWS Bedrock, Cohere, and Mistral are not implemented by this provider
+factory and must not be selected as if they were supported.
 
 ### Target Agent Providers
 | Provider | Class | Use Case |
@@ -195,6 +204,12 @@ PRIMARY_JUDGE_PROVIDER=openai
 PRIMARY_JUDGE_MODEL=gpt-4o-2024-08-06
 PRIMARY_JUDGE_API_KEY=sk-...
 PRIMARY_JUDGE_BASE_URL=https://api.openai.com/v1
+
+# Other supported providers can use the same role-specific fields:
+# PRIMARY_JUDGE_PROVIDER=google       # Gemini API key goes in PRIMARY_JUDGE_API_KEY
+# PRIMARY_JUDGE_PROVIDER=ollama      # Optional base URL; defaults to localhost:11434/v1
+# PRIMARY_JUDGE_PROVIDER=openai_compatible
+# PRIMARY_JUDGE_BASE_URL=https://operator-configured-endpoint/v1
 
 # Secondary Judge
 SECONDARY_JUDGE_PROVIDER=anthropic

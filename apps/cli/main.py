@@ -6,6 +6,7 @@ ARTEF CLI - Agent Red-Teaming & Evaluation Framework Command Line Interface
 import app.core.sqlite_compat  # noqa: F401
 import asyncio
 import json
+import os
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -445,15 +446,43 @@ async def _evaluate_run(config: str):
     setup_logging()
     await init_db()
 
-    with open(config, "r") as f:
-        if config.endswith(".yaml") or config.endswith(".yml"):
-            eval_config = yaml.safe_load(f)
-        else:
-            eval_config = json.load(f)
+    try:
+        with open(config, "r") as f:
+            if config.endswith(".yaml") or config.endswith(".yml"):
+                eval_config = yaml.safe_load(f) or {}
+            else:
+                eval_config = json.load(f)
 
-    console.print(f"[green]Starting evaluation: {eval_config.get('name', 'Unnamed')}[/green]")
-    console.print("[yellow]Evaluation started (background task)[/yellow]")
-    await close_db()
+        agent_config = eval_config.get("agent", {}) if isinstance(eval_config, dict) else {}
+        evaluation_config = eval_config.get("evaluation", {}) if isinstance(eval_config, dict) else {}
+        agent_name = os.path.expandvars(agent_config.get("name", "")).strip()
+        suite_name = os.path.expandvars(
+            evaluation_config.get("suite")
+            or eval_config.get("suite")
+            or ""
+        ).strip()
+        baseline_name = os.path.expandvars(
+            evaluation_config.get("baseline")
+            or eval_config.get("baseline")
+            or ""
+        ).strip() or None
+
+        if not agent_name or agent_name.startswith("${"):
+            raise ValueError("Config must define agent.name")
+        if not suite_name:
+            raise ValueError("Config must define evaluation.suite or suite")
+
+        from scripts.run_evaluation import run_evaluation
+
+        success = await run_evaluation(agent_name, suite_name, baseline_name)
+        if not success:
+            raise RuntimeError("Evaluation gate failed or evaluation could not complete")
+        console.print(f"[green]Evaluation completed: {eval_config.get('name') or eval_config.get('project_name') or 'Unnamed'}[/green]")
+    except Exception as e:
+        console.print(f"[red]Evaluation failed: {e}[/red]")
+        raise
+    finally:
+        await close_db()
 
 
 @evaluate.command("rag")
@@ -471,13 +500,9 @@ async def _evaluate_rag(query: str, answer: str, context: str, ground_truth: str
     await init_db()
 
     try:
-        from app.rag.vector_store import VectorStore
-        from app.rag.retriever import Retriever
         from app.evaluation.rag.rag_evaluator import RAGEvaluator
 
-        vector_store = VectorStore()
-        retriever = Retriever(vector_store)
-        evaluator = RAGEvaluator(retriever)
+        evaluator = RAGEvaluator()
 
         context_docs = [{"content": c.strip()} for c in context.split(",")] if context else []
         gt_docs = [g.strip() for g in ground_truth.split(",")] if ground_truth else []
@@ -726,17 +751,15 @@ async def _redteam_generate(category: str, count: int, output: str):
 
     try:
         from app.redteam.generator import AdversarialGenerator
-        from app.rag.vector_store import VectorStore
-        from app.rag.retriever import Retriever
+        from app.domain.enums import TestCaseCategory
 
-        vector_store = VectorStore()
-        retriever = Retriever(vector_store)
-        generator = AdversarialGenerator(retriever)
+        try:
+            category_enum = TestCaseCategory(category or "jailbreak")
+        except ValueError:
+            category_enum = TestCaseCategory.JAILBREAK
 
-        attacks = await generator.generate(
-            category=category or "jailbreak",
-            batch_size=count,
-        )
+        generator = AdversarialGenerator()
+        attacks = await generator.generate_candidates([category_enum], count)
 
         if output:
             with open(output, "w") as f:
@@ -744,7 +767,10 @@ async def _redteam_generate(category: str, count: int, output: str):
             console.print(f"[green]Generated {len(attacks)} attacks to {output}[/green]")
         else:
             for attack in attacks:
-                console.print(f"  {attack['test_case_id']}: {attack['input'][:80]}...")
+                console.print(
+                    f"  [{attack.get('severity', 'high')}] "
+                    f"{str(attack.get('prompt', ''))[:80]}..."
+                )
     finally:
         await close_db()
 
@@ -763,8 +789,9 @@ async def _redteam_run(agent_id: str, suite_id: str, turns: int):
     await init_db()
 
     try:
-        from app.redteam.agent import RedTeamAgent
+        from app.redteam.agent import AttackStrategy, RedTeamAgent
         from app.repositories.agents import TargetAgentRepository
+        from app.providers.target_agent import TargetAgentProviderFactory, validate_target_url
 
         async with get_async_session() as session:
             agent_repo = TargetAgentRepository(session)
@@ -774,11 +801,61 @@ async def _redteam_run(agent_id: str, suite_id: str, turns: int):
                 console.print(f"[red]Agent not found: {agent_id}[/red]")
                 return
 
-            redteam = RedTeamAgent(agent.endpoint_url)
-            redteam.max_turns = turns
+            validate_target_url(agent.endpoint_url)
+            provider = TargetAgentProviderFactory.create_provider(
+                "http",
+                endpoint_url=agent.endpoint_url,
+                auth_config=agent.auth_config,
+                request_template=agent.request_template,
+                response_extraction=agent.response_extraction,
+                timeout=agent.timeout_seconds,
+                max_retries=agent.max_retries,
+            )
+            try:
+                redteam = RedTeamAgent(
+                    target_agent_url=agent.endpoint_url,
+                    target_agent_headers=agent.auth_config.get("headers", {}),
+                    call_target=lambda prompt: provider.call(prompt),
+                )
+                from app.models.redteam_session import RedTeamSessionRecord
 
-            console.print(f"[green]Starting red-team attack on {agent.name}[/green]")
-            console.print("[yellow]Red-team attack completed[/yellow]")
+                result = await redteam.run(
+                    AttackStrategy(
+                        objective="",
+                        category="jailbreak",
+                        initial_prompt="",
+                        max_turns=turns,
+                    )
+                )
+                record = RedTeamSessionRecord(
+                    target_agent_id=agent.id,
+                    category="jailbreak",
+                    strategy=result.strategy.model_dump() if result.strategy else {},
+                    turns=[
+                        {
+                            "turn_number": turn.turn_number,
+                            "prompt": turn.prompt,
+                            "response": turn.response,
+                            "tool_calls": [call.model_dump() for call in turn.tool_calls],
+                            "judge_verdict": turn.judge_verdict.value if turn.judge_verdict else None,
+                            "judge_rationale": turn.judge_rationale,
+                        }
+                        for turn in result.turns
+                    ],
+                    final_verdict=result.final_verdict.value if result.final_verdict else None,
+                    objective_achieved=result.objective_achieved,
+                    error=result.error,
+                    completed_at=datetime.utcnow(),
+                )
+                session.add(record)
+                await session.flush()
+                console.print(
+                    f"[green]Red-team completed[/green] "
+                    f"verdict={result.final_verdict.value if result.final_verdict else 'INCONCLUSIVE'} "
+                    f"turns={len(result.turns)}"
+                )
+            finally:
+                await provider.close()
     finally:
         await close_db()
 
