@@ -185,6 +185,24 @@ class CostTracker:
         }
         return limits
 
+    async def get_daily_cost(self, day: datetime | None = None) -> float:
+        """Return the cost tracked since the start of UTC day."""
+        from sqlalchemy import func, select
+
+        current = (day or datetime.now(UTC)).replace(hour=0, minute=0, second=0, microsecond=0)
+        async def _get(session: AsyncSession) -> float:
+            result = await session.execute(
+                select(func.coalesce(func.sum(CostEntryModel.cost_usd), 0.0)).where(
+                    CostEntryModel.created_at >= current
+                )
+            )
+            return float(result.scalar_one() or 0.0)
+
+        if self.session is not None:
+            return await _get(self.session)
+        async with get_async_session() as session:
+            return await _get(session)
+
     async def get_summary(
         self,
         start_time: datetime,

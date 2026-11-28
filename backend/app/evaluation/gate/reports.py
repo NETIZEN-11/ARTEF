@@ -51,7 +51,7 @@ class GateReportGenerator:
         properties = ET.SubElement(testsuite, "properties")
         for key, value in {
             "suite_id": str(run.suite_id),
-            "agent_id": str(run.target_agent_id),
+            "agent_id": str(run.target_agent_id) if run.target_agent_id else None,
             "suite_version": str(run.suite_version),
             "framework_version": run.framework_version,
             "total_cost_usd": str(run.total_cost_usd),
@@ -128,7 +128,7 @@ class GateReportGenerator:
                 "run_id": str(run.id),
                 "suite_id": str(run.suite_id),
                 "suite_version": run.suite_version,
-                "agent_id": str(run.target_agent_id),
+                "agent_id": str(run.target_agent_id) if run.target_agent_id else None,
                 "framework_version": run.framework_version,
                 "started_at": run.started_at.isoformat() if run.started_at else None,
                 "completed_at": run.completed_at.isoformat() if run.completed_at else None,
