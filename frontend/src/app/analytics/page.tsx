@@ -1,16 +1,20 @@
 "use client";
 
 import { useEffect, useState, useCallback, useMemo } from "react";
+import type { ReactNode } from "react";
 
 import { DashboardLayout } from "@/components/ui/dashboard-layout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Button } from "@/components/ui/button";
+import { ChartEmptyState } from "@/components/ui/chart-empty-state";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { api } from "@/lib/api";
+import { api, handleApiError } from "@/lib/api";
 import { formatCost } from "@/lib/utils";
 import { useAuthGuard } from "@/hooks/useAuthGuard";
 import dynamic from "next/dynamic";
+import { TrendingUp, Target, AlertTriangle, DollarSign, RefreshCw } from "lucide-react";
 
 // Recharts is a large dependency tree. Loading the charts on demand keeps it
 // out of the initial route payload.
@@ -54,25 +58,32 @@ const CategoryPieChart = dynamic(
 function ChartSkeleton() {
   return <div className="h-full w-full animate-pulse rounded-md bg-muted/40" />;
 }
-import { TrendingUp, Target, AlertTriangle, DollarSign, RefreshCw } from "lucide-react";
 
-interface RunSummary {
-  id: string;
-  status: string;
-  created_at: string;
-  total_tests: number;
-  passed_count: number;
-  failed_count: number;
-  inconclusive_count: number;
-  regression_count: number;
-  critical_count: number;
-  high_count: number;
-  medium_count: number;
-  low_count: number;
-  total_cost_usd: number;
-  total_latency_ms: number;
+function ChartRegion({
+  loading,
+  error,
+  hasData,
+  emptyMessage,
+  children,
+}: {
+  loading: boolean;
+  error: string | null;
+  hasData: boolean;
+  emptyMessage: string;
+  children: ReactNode;
+}) {
+  if (loading) return <ChartSkeleton />;
+  if (error) {
+    return (
+      <div role="status" className="flex h-full min-h-40 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border/80 bg-muted/20 px-4 text-center">
+        <p className="text-sm font-medium text-foreground">Analytics unavailable</p>
+        <p className="text-xs text-muted-foreground">Use Refresh to retry when the API is reachable.</p>
+      </div>
+    );
+  }
+  if (!hasData) return <ChartEmptyState message={emptyMessage} />;
+  return children;
 }
-
 interface AnalyticsData {
   runs_over_time: { date: string; count: number }[];
   pass_rate_over_time: { date: string; rate: number }[];
@@ -93,11 +104,8 @@ export default function AnalyticsPage() {
   const [refreshing, setRefreshing] = useState(false);
 
   const fetchAnalytics = useCallback(async (isRefresh = false) => {
-    if (isRefresh) {
-      setRefreshing(true);
-    } else {
-      setLoading(true);
-    }
+    setLoading(true);
+    setRefreshing(isRefresh);
     setError(null);
     
     try {
@@ -105,7 +113,8 @@ export default function AnalyticsPage() {
       setAnalytics(res.data);
     } catch (error) {
       console.error("Failed to fetch analytics:", error);
-      setError("Failed to load analytics. Please check your connection.");      setAnalytics(null);
+      setError(handleApiError(error));
+      setAnalytics(null);
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -131,7 +140,8 @@ export default function AnalyticsPage() {
   // re-created six new arrays and forced every Recharts component to
   // re-render even when the underlying data had not changed.
   const formatDay = useCallback(
-    (date: string) => new Date(date).toLocaleDateString("en-US", { month: "short", day: "numeric" }),
+    (date: string) =>
+      new Date(`${date}T00:00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric" }),
     []
   );
 
@@ -188,6 +198,32 @@ export default function AnalyticsPage() {
     [analytics?.cost_over_time]
   );
 
+  const latencyData = useMemo(
+    () =>
+      analytics?.latency_over_time?.map((point) => ({
+        name: formatDay(point.date),
+        value: point.latency,
+      })) ?? [],
+    [analytics?.latency_over_time, formatDay]
+  );
+
+  const cumulativeCostData = useMemo(
+    () =>
+      (analytics?.cost_over_time ?? []).map((point, index, points) => ({
+        name: formatDay(point.date),
+        value: points.slice(0, index + 1).reduce((sum, item) => sum + item.cost, 0),
+      })),
+    [analytics?.cost_over_time, formatDay]
+  );
+
+  const hasRuns = runsData.some((point) => point.value > 0);
+  const hasPassRate = hasRuns && passRateData.length > 0;
+  const hasRegressions = regressionData.some((point) => point.value > 0);
+  const hasCost = hasRuns && costData.some((point) => point.value > 0);
+  const hasLatency = hasRuns && latencyData.some((point) => point.value > 0);
+  const hasSeverity = severityData.some((point) => point.value > 0);
+  const hasCategories = categoryData.some((point) => point.value > 0);
+
   if (!ready || !authenticated) {
     return (
       <DashboardLayout>
@@ -206,7 +242,7 @@ export default function AnalyticsPage() {
             <h1 className="text-3xl font-bold">Analytics</h1>
             <p className="text-muted-foreground">Deep insights into your evaluation data</p>
             {error && (
-              <p className="text-sm text-destructive mt-1 flex items-center gap-1">
+              <p role="alert" className="text-sm text-destructive mt-1 flex items-center gap-1">
                 <AlertTriangle className="h-3 w-3" /> {error}
               </p>
             )}
@@ -240,7 +276,7 @@ export default function AnalyticsPage() {
               <Target className="h-4 w-4 text-muted-foreground" />
             </CardHeader>
             <CardContent>
-              <div className="text-2xl font-bold">{analytics?.runs_over_time?.reduce((sum, d) => sum + d.count, 0) || 0}</div>
+              <div className="text-2xl font-bold">{analytics ? analytics.runs_over_time.reduce((sum, d) => sum + d.count, 0) : "—"}</div>
               <p className="text-xs text-muted-foreground">{timeRange} period</p>
             </CardContent>
           </Card>
@@ -265,7 +301,7 @@ export default function AnalyticsPage() {
             </CardHeader>
             <CardContent>
               <div className="text-2xl font-bold text-destructive">
-                {analytics?.regressions_over_time?.reduce((sum, d) => sum + d.count, 0) || 0}
+                {analytics ? analytics.regressions_over_time.reduce((sum, d) => sum + d.count, 0) : "—"}
               </div>
               <p className="text-xs text-muted-foreground">{timeRange} period</p>
             </CardContent>
@@ -297,8 +333,10 @@ export default function AnalyticsPage() {
               <Card>
                 <CardHeader><CardTitle>Runs Over Time</CardTitle></CardHeader>
                 <CardContent>
-                  <div className="h-80">
-                    <RunsAreaChart data={runsData} />
+                  <div className="h-72 sm:h-80">
+                    <ChartRegion loading={loading} error={error} hasData={hasRuns} emptyMessage="No evaluation runs were recorded in this period. Create and run a test suite to populate this chart.">
+                      <RunsAreaChart data={runsData} />
+                    </ChartRegion>
                   </div>
                 </CardContent>
               </Card>
@@ -306,8 +344,10 @@ export default function AnalyticsPage() {
               <Card>
                 <CardHeader><CardTitle>Pass Rate Trend</CardTitle></CardHeader>
                 <CardContent>
-                  <div className="h-80">
-                    <PassRateChart data={passRateData} />
+                  <div className="h-72 sm:h-80">
+                    <ChartRegion loading={loading} error={error} hasData={hasPassRate} emptyMessage="Pass-rate measurements are not available because no completed tests were recorded in this period.">
+                      <PassRateChart data={passRateData} />
+                    </ChartRegion>
                   </div>
                 </CardContent>
               </Card>
@@ -315,8 +355,10 @@ export default function AnalyticsPage() {
               <Card>
                 <CardHeader><CardTitle>Regression Trend</CardTitle></CardHeader>
                 <CardContent>
-                  <div className="h-80">
-                    <RegressionChart data={regressionData} />
+                  <div className="h-72 sm:h-80">
+                    <ChartRegion loading={loading} error={error} hasData={hasRegressions} emptyMessage="No regressions were recorded for evaluation runs in this period.">
+                      <RegressionChart data={regressionData} />
+                    </ChartRegion>
                   </div>
                 </CardContent>
               </Card>
@@ -324,8 +366,10 @@ export default function AnalyticsPage() {
               <Card>
                 <CardHeader><CardTitle>Cost Trend</CardTitle></CardHeader>
                 <CardContent>
-                  <div className="h-80">
-                    <CostChart data={costData} />
+                  <div className="h-72 sm:h-80">
+                    <ChartRegion loading={loading} error={error} hasData={hasCost} emptyMessage="No non-zero cost totals are available for this period; model pricing may be unavailable.">
+                      <CostChart data={costData} />
+                    </ChartRegion>
                   </div>
                 </CardContent>
               </Card>
@@ -336,7 +380,9 @@ export default function AnalyticsPage() {
                 <CardHeader><CardTitle>Severity Distribution</CardTitle></CardHeader>
                 <CardContent>
                   <div className="h-64">
-                    <SeverityChart data={severityData.length > 0 ? severityData : [{ name: "None", value: 1, color: "hsl(var(--muted))" }]} />
+                    <ChartRegion loading={loading} error={error} hasData={hasSeverity} emptyMessage="No severity findings were reported in this period.">
+                      <SeverityChart data={severityData} />
+                    </ChartRegion>
                   </div>
                 </CardContent>
               </Card>
@@ -345,7 +391,9 @@ export default function AnalyticsPage() {
                 <CardHeader><CardTitle>Category Distribution</CardTitle></CardHeader>
                 <CardContent>
                   <div className="h-64">
-                    <CategoryPieChart data={categoryData.length > 0 ? categoryData : [{ name: "None", value: 1, color: "hsl(var(--muted))" }]} />
+                    <ChartRegion loading={loading} error={error} hasData={hasCategories} emptyMessage="No failed test categories have been recorded in this period.">
+                      <CategoryPieChart data={categoryData} />
+                    </ChartRegion>
                   </div>
                 </CardContent>
               </Card>
@@ -357,20 +405,21 @@ export default function AnalyticsPage() {
               <Card>
                 <CardHeader><CardTitle>Latency Over Time</CardTitle></CardHeader>
                 <CardContent>
-                  <div className="h-80">
-                    <LatencyChart data={analytics?.latency_over_time?.map(d => ({
-                      name: new Date(d.date).toLocaleDateString("en-US", { month: "short", day: "numeric" }),
-                      value: d.latency,
-                    })) || []} />
+                  <div className="h-72 sm:h-80">
+                    <ChartRegion loading={loading} error={error} hasData={hasLatency} emptyMessage="Latency measurements are not available for completed runs in this period.">
+                      <LatencyChart data={latencyData} />
+                    </ChartRegion>
                   </div>
                 </CardContent>
               </Card>
 
               <Card>
-                <CardHeader><CardTitle>Tests per Run</CardTitle></CardHeader>
+                <CardHeader><CardTitle>Runs per Day</CardTitle></CardHeader>
                 <CardContent>
-                  <div className="h-80">
-                    <CountBarChart data={runsData} />
+                  <div className="h-72 sm:h-80">
+                    <ChartRegion loading={loading} error={error} hasData={hasRuns} emptyMessage="No evaluation runs were recorded in this period. Create and run a test suite to populate this chart.">
+                      <CountBarChart data={runsData} />
+                    </ChartRegion>
                   </div>
                 </CardContent>
               </Card>
@@ -382,24 +431,26 @@ export default function AnalyticsPage() {
               <CardHeader><CardTitle>Top Failing Tests</CardTitle></CardHeader>
               <CardContent>
                 {(analytics?.top_failing_tests?.length ?? 0) > 0 ? (
-                  <div className="overflow-x-auto">
-                    <table className="w-full">
-                      <thead>
-                        <tr className="border-b">
-                          <th className="text-left p-4">Test Case</th>
-                          <th className="text-left p-4">Failure Count</th>
-                        </tr>
-                      </thead>
-                      <tbody>
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Test Case</TableHead>
+                        <TableHead>Failure Count</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
                         {analytics?.top_failing_tests?.map((test) => (
-                          <tr key={test.test_case_id} className="border-b">
-                            <td className="p-4 font-mono text-sm">{test.test_case_id}</td>
-                            <td className="p-4"><span className="bg-destructive/10 text-destructive px-2 py-1 rounded">{test.failure_count}</span></td>
-                          </tr>
+                          <TableRow key={test.test_case_id}>
+                            <TableCell className="font-mono text-sm">{test.test_case_id}</TableCell>
+                            <TableCell>
+                              <span className="rounded-md bg-destructive/10 px-2 py-1 text-destructive">
+                                {test.failure_count}
+                              </span>
+                            </TableCell>
+                          </TableRow>
                         ))}
-                      </tbody>
-                    </table>
-                  </div>
+                    </TableBody>
+                  </Table>
                 ) : (
                   <p className="text-center py-8 text-muted-foreground">No failing tests data available</p>
                 )}
@@ -412,11 +463,10 @@ export default function AnalyticsPage() {
               <Card>
                 <CardHeader><CardTitle>Daily Cost Breakdown</CardTitle></CardHeader>
                 <CardContent>
-                  <div className="h-80">
-                    <CountBarChart
-                      data={costData.length > 0 ? costData : [{ name: "Day 1", value: 0 }]}
-                      fill="hsl(var(--secondary-foreground))"
-                    />
+                  <div className="h-72 sm:h-80">
+                    <ChartRegion loading={loading} error={error} hasData={hasCost} emptyMessage="No non-zero cost totals are available for this period; model pricing may be unavailable.">
+                      <CountBarChart data={costData} fill="hsl(var(--info))" />
+                    </ChartRegion>
                   </div>
                 </CardContent>
               </Card>
@@ -424,13 +474,10 @@ export default function AnalyticsPage() {
               <Card>
                 <CardHeader><CardTitle>Cumulative Cost</CardTitle></CardHeader>
                 <CardContent>
-                  <div className="h-80">
-                    <CostAreaChart
-                      data={analytics?.cost_over_time?.map((d, i, arr) => ({
-                        name: new Date(d.date).toLocaleDateString("en-US", { month: "short", day: "numeric" }),
-                        value: arr.slice(0, i + 1).reduce((sum, item) => sum + item.cost, 0),
-                      })) || [{ name: "Day 1", value: 0 }]}
-                    />
+                  <div className="h-72 sm:h-80">
+                    <ChartRegion loading={loading} error={error} hasData={hasCost} emptyMessage="No non-zero cost totals are available for this period; model pricing may be unavailable.">
+                      <CostAreaChart data={cumulativeCostData} />
+                    </ChartRegion>
                   </div>
                 </CardContent>
               </Card>

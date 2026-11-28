@@ -5,6 +5,7 @@ import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import { DashboardLayout } from "@/components/ui/dashboard-layout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 import { formatDate, formatDuration, formatCost, getStatusColor } from "@/lib/utils";
@@ -433,41 +434,40 @@ export default function DashboardPage() {
                 <p>Create your first evaluation to get started!</p>
               </div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full">
-                  <thead>
-                    <tr className="border-b">
-                      <th className="text-left p-4">Run ID</th>
-                      <th className="text-left p-4">Status</th>
-                      <th className="text-left p-4">Tests</th>
-                      <th className="text-left p-4">Results</th>
-                      <th className="text-left p-4">Regressions</th>
-                      <th className="text-left p-4">Cost</th>
-                      <th className="text-left p-4">Created</th>
-                    </tr>
-                  </thead>
-                  <tbody>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Run ID</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead>Tests</TableHead>
+                    <TableHead>Results</TableHead>
+                    <TableHead>Regressions</TableHead>
+                    <TableHead>Cost</TableHead>
+                    <TableHead>Created</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
                     {recentRuns.map((run) => (
-                      <tr
+                      <TableRow
                         key={run.id}
-                        className="border-b hover:bg-muted/50 cursor-pointer"
+                        className="cursor-pointer"
                         onClick={() => router.push(`/runs/${run.id}`)}
                       >
-                        <td className="p-4 font-mono text-sm">{run.id?.slice(0, 8) || "N/A"}...</td>
-                        <td className="p-4">
+                        <TableCell className="font-mono text-sm">{run.id?.slice(0, 8) || "N/A"}...</TableCell>
+                        <TableCell>
                           <span
                             className={`px-2 py-1 rounded-full text-xs font-medium ${getStatusColor(run.status)}`}
                           >
                             {run.status.replace("_", " ")}
                           </span>
-                        </td>
-                        <td className="p-4">{run.total_tests}</td>
-                        <td className="p-4">
+                        </TableCell>
+                        <TableCell>{run.total_tests}</TableCell>
+                        <TableCell>
                           <span className="text-green-600">{run.passed_count}</span> /{" "}
                           <span className="text-red-600">{run.failed_count}</span> /{" "}
                           <span className="text-yellow-600">{run.inconclusive_count}</span>
-                        </td>
-                        <td className="p-4">
+                        </TableCell>
+                        <TableCell>
                           {run.critical_count > 0 && (
                             <span className="text-red-600 font-medium">Critical: {run.critical_count}</span>
                           )}
@@ -486,14 +486,13 @@ export default function DashboardPage() {
                             run.low_count === 0 && (
                               <span className="text-muted-foreground text-xs">0 findings</span>
                             )}
-                        </td>
-                        <td className="p-4">{formatCost(run.total_cost_usd)}</td>
-                        <td className="p-4 text-sm text-muted-foreground">{formatDate(run.created_at)}</td>
-                      </tr>
+                        </TableCell>
+                        <TableCell>{formatCost(run.total_cost_usd)}</TableCell>
+                        <TableCell className="text-sm text-muted-foreground">{formatDate(run.created_at)}</TableCell>
+                      </TableRow>
                     ))}
-                  </tbody>
-                </table>
-              </div>
+                </TableBody>
+              </Table>
             )}
           </CardContent>
         </Card>
