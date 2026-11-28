@@ -217,7 +217,13 @@ def test_runs_list_and_analytics_reflect_stored_results(client: TestClient, logi
     """runs/page.tsx shows names and the gate; analytics/page.tsx must not show invented data."""
     headers = login("admin")
     empty = client.get("/api/v1/analytics", params={"range": "30d"}, headers=headers).json()
-    assert empty["category_distribution"] == [] and empty["top_failing_tests"] == []
+    assert empty["category_distribution"] == []
+    assert empty["top_failing_tests"] == []
+    assert empty["runs_over_time"] == []
+    assert empty["pass_rate_over_time"] == []
+    assert empty["regressions_over_time"] == []
+    assert empty["cost_over_time"] == []
+    assert empty["latency_over_time"] == []
 
     suite = client.post(
         "/api/v1/suites",
@@ -242,5 +248,8 @@ def test_runs_list_and_analytics_reflect_stored_results(client: TestClient, logi
     assert listed["gate_decision"] is not None
 
     analytics = client.get("/api/v1/analytics", params={"range": "30d"}, headers=headers).json()
+    assert any(point["count"] > 0 for point in analytics["runs_over_time"])
+    assert analytics["pass_rate_over_time"]
+    assert analytics["pass_rate_over_time"][-1]["rate"] == 0
     assert analytics["category_distribution"] == [{"category": "Jailbreak", "count": 1}]
     assert analytics["top_failing_tests"] == [{"test_case_id": "JB_ANALYTICS", "failure_count": 1}]

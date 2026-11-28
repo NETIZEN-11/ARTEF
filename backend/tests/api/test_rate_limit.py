@@ -1,7 +1,9 @@
 import pytest
 from unittest.mock import patch, MagicMock
 
-from app.core.rate_limit import RateLimiter, settings
+from fastapi import HTTPException
+
+from app.core.rate_limit import RateLimiter, RedisRateLimiter, settings
 
 
 class TestRateLimiter:
@@ -53,3 +55,19 @@ class TestRateLimitDependency:
         request.client.host = "127.0.0.1"
         request.url.path = "/api/v1/test"
         request.state = MagicMock()
+
+
+class TestRedisRateLimiter:
+    @pytest.mark.asyncio
+    async def test_redis_outage_fails_closed(self):
+        limiter = RedisRateLimiter()
+        async def ensure_unavailable():
+            limiter.redis_client = None
+            limiter._initialized = True
+
+        limiter._ensure_client = ensure_unavailable
+
+        with pytest.raises(HTTPException) as exc:
+            await limiter.check_rate_limit("client:/api/v1/test")
+
+        assert exc.value.status_code == 503
