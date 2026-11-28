@@ -37,10 +37,10 @@ class Run(Base):
     __tablename__ = "runs"
 
     id: Mapped[String] = mapped_column(UUIDString(), primary_key=True, default=lambda: str(uuid4()))
-    target_agent_id: Mapped[String] = mapped_column(
+    target_agent_id: Mapped[String | None] = mapped_column(
         UUIDString(),
         ForeignKey("target_agents.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
         index=True,
     )
     suite_id: Mapped[String] = mapped_column(
@@ -99,7 +99,7 @@ class Run(Base):
         UUIDString(), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
 
-    target_agent: Mapped["TargetAgent"] = relationship(back_populates="runs", lazy="joined")
+    target_agent: Mapped["TargetAgent | None"] = relationship(back_populates="runs", lazy="joined")
     suite: Mapped["TestSuite"] = relationship(back_populates="runs", lazy="joined")
     baseline: Mapped[Optional["Baseline"]] = relationship(foreign_keys=[baseline_id], lazy="joined")
     matrix: Mapped[Optional["EvaluationMatrix"]] = relationship(back_populates="runs", lazy="joined")

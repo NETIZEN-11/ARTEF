@@ -7,6 +7,7 @@ from app.models.feature_flag import FeatureFlag, Notification
 from app.models.guardrails import Guardrail, GuardrailConfig, GuardrailFinding
 from app.models.matrix import EvaluationMatrix, EvaluationMatrixCell
 from app.models.model_config import ModelConfig, PromptVersion
+from app.models.mcp_config import MCPConfig
 from app.models.redteam_session import RedTeamSessionRecord
 from app.models.regression import Regression, SeverityFinding
 from app.models.review import ReviewLabel, ReviewQueue
@@ -35,6 +36,7 @@ __all__ = [
     "Guardrail",
     "GuardrailConfig",
     "GuardrailFinding",
+    "MCPConfig",
     "ModelConfig",
     "Notification",
     "Permission",
