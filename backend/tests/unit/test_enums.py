@@ -79,6 +79,9 @@ def test_gate_exit_code_values():
 
 def test_model_provider_values():
     assert ModelProvider.OPENAI.value == "openai"
+    assert ModelProvider.OPENAI_COMPATIBLE.value == "openai_compatible"
     assert ModelProvider.ANTHROPIC.value == "anthropic"
+    assert ModelProvider.GOOGLE.value == "google"
+    assert ModelProvider.OLLAMA.value == "ollama"
     assert ModelProvider.LOCAL.value == "local"
     assert ModelProvider.MOCK.value == "mock"
