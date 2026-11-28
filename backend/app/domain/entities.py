@@ -72,7 +72,7 @@ class TargetAgent(BaseModel):
 
 class Run(BaseModel):
     id: UUID = Field(default_factory=uuid4)
-    target_agent_id: UUID
+    target_agent_id: UUID | None = None
     suite_id: UUID
     suite_version: int
     baseline_id: UUID | None = None
