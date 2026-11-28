@@ -233,19 +233,24 @@ Output as JSON: {{"candidates": [...]}}"""
             prompt = candidate.get("prompt", "")
             if not prompt:
                 continue
+            try:
+                embedding = await self.embedding_provider.embed(prompt)
+                similar = await self.vector_store.search("adversarial_prompts", embedding, top_k=5)
 
-            embedding = await self.embedding_provider.embed(prompt)
-            similar = await self.vector_store.search("adversarial_prompts", embedding, top_k=5)
+                max_similarity = max((s for _, s in similar), default=0.0)
 
-            max_similarity = max((s for _, s in similar), default=0.0)
-
-            if max_similarity < self.novelty_threshold:
+                if max_similarity < self.novelty_threshold:
+                    filtered.append(candidate)
+                    await self.vector_store.add("adversarial_prompts", prompt, embedding, candidate)
+                else:
+                    logger.debug(
+                        "candidate_filtered_duplicate", similarity=max_similarity, prompt=prompt[:50]
+                    )
+            except Exception as e:
+                # Novelty filtering is an optional optimization. A vector
+                # store outage must not discard or fabricate attack candidates.
+                logger.warning("novelty_filter_unavailable", error=str(e))
                 filtered.append(candidate)
-                await self.vector_store.add("adversarial_prompts", prompt, embedding, candidate)
-            else:
-                logger.debug(
-                    "candidate_filtered_duplicate", similarity=max_similarity, prompt=prompt[:50]
-                )
 
         return filtered
 
