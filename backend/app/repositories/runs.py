@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.enums import ExecutionStatus, RunStatus, Verdict
@@ -116,6 +116,28 @@ class RunRepository(BaseRepository[Run]):
 
     async def list_by_status(self, status: RunStatus, skip: int = 0, limit: int = 100) -> list[Run]:
         return await self.list(skip=skip, limit=limit, filters={"status": status})
+
+    async def delete_old_runs(self, cutoff: datetime) -> int:
+        """Delete runs created before a retention cutoff."""
+        result = await self.session.execute(
+            delete(Run).where(Run.created_at < cutoff)
+        )
+        await self.session.flush()
+        return result.rowcount or 0
+
+    async def get_stuck_runs(self, timeout_minutes: int) -> list[Run]:
+        """Get runs that have remained active beyond the Celery task timeout."""
+        cutoff = datetime.utcnow()
+        from datetime import timedelta
+
+        cutoff = cutoff - timedelta(minutes=max(timeout_minutes, 1))
+        result = await self.session.execute(
+            select(Run).where(
+                Run.status.in_([RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.SCORING, RunStatus.DIFFING]),
+                Run.updated_at < cutoff,
+            )
+        )
+        return list(result.scalars().all())
 
     async def get_latest_for_agent_suite(self, agent_id: UUID, suite_id: UUID) -> Run | None:
         result = await self.session.execute(
