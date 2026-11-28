@@ -14,6 +14,8 @@ import type {
   MatrixConfiguration,
   EvaluationMatrix,
   MatrixExecutionSummary,
+  MatrixComparisonSummary,
+  RAGEvaluationResult,
   Dataset,
   DatasetVersion,
   DatasetSplit,
@@ -48,8 +50,12 @@ class ARTEFClient {
   private refreshToken: string | null = null;
 
   constructor(config: ARTEFClientConfig) {
+    const normalizedBaseURL = config.baseURL
+      .trim()
+      .replace(/\/+$/, "")
+      .replace(/\/api\/v1$/, "");
     this.client = axios.create({
-      baseURL: config.baseURL,
+      baseURL: normalizedBaseURL,
       timeout: config.timeout || 30000,
       headers: {
         "Content-Type": "application/json",
@@ -341,12 +347,13 @@ class ARTEFClient {
   }
 
   async evaluateRAG(data: {
+    test_case_id?: string;
     query: string;
     answer: string;
     retrieved_docs: Array<Record<string, unknown>>;
     ground_truth_docs?: string[];
-  }): Promise<any> {
-    const response = await this.client.post<any>("/api/v1/evaluate/rag", data);
+  }): Promise<RAGEvaluationResult> {
+    const response = await this.client.post<RAGEvaluationResult>("/api/v1/rag/evaluate", data);
     return response.data;
   }
 
@@ -489,8 +496,13 @@ class ARTEFClient {
     return response.data;
   }
 
-  async listMatrices(params?: { suite_id?: string; status?: string; skip?: number; limit?: number }): Promise<PaginatedResponse<EvaluationMatrix>> {
-    const response = await this.client.get<PaginatedResponse<EvaluationMatrix>>("/api/v1/matrices", { params });
+  async listMatrices(params?: { suite_id?: string; status?: string; skip?: number; limit?: number }): Promise<EvaluationMatrix[]> {
+    const response = await this.client.get<EvaluationMatrix[]>("/api/v1/matrices", { params });
+    return response.data;
+  }
+
+  async getMatrixComparison(id: string): Promise<MatrixComparisonSummary> {
+    const response = await this.client.get<MatrixComparisonSummary>(`/api/v1/matrices/${id}/comparison`);
     return response.data;
   }
 

@@ -445,6 +445,8 @@ export interface MatrixConfig {
 export interface MatrixConfiguration {
   model_id: string;
   model_provider: string;
+  execution_mode?: "target_agent" | "provider";
+  target_agent_id?: string;
   model_parameters?: Record<string, any>;
   prompt_version_id?: string;
   prompt_variables?: Record<string, any>;
@@ -487,6 +489,46 @@ export interface MatrixExecutionSummary {
   running_cells: number;
   overall_status: string;
   cells: any[];
+}
+
+export interface ComparisonCaseResult {
+  test_case_id: string;
+  test_case_label: string;
+  input: string;
+  verdict: "PASS" | "FAIL" | "INCONCLUSIVE" | null;
+  confidence: number | null;
+  response: string | null;
+  latency_ms: number | null;
+  estimated_tokens: number | null;
+  estimated_cost_usd: number | null;
+  error: string | null;
+}
+
+export interface ModelComparisonResult {
+  configuration_key: string;
+  model_id: string;
+  model_provider: string;
+  target_agent_id: string | null;
+  target_agent_name: string | null;
+  total_cases: number;
+  completed_cases: number;
+  passed_count: number;
+  failed_count: number;
+  inconclusive_count: number;
+  pass_rate: number | null;
+  average_latency_ms: number | null;
+  estimated_tokens: number | null;
+  estimated_cost_usd: number | null;
+  cost_pricing_available: boolean;
+  is_best: boolean;
+  results: ComparisonCaseResult[];
+}
+
+export interface MatrixComparisonSummary {
+  matrix_id: string;
+  status: string;
+  best_model_key: string | null;
+  models: ModelComparisonResult[];
 }
 
 export interface Dataset {
