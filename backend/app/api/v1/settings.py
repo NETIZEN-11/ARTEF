@@ -1,9 +1,12 @@
 import difflib
+import re
 from datetime import datetime
+from time import perf_counter
+from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field, field_validator
 
 from app.api.deps import (
     TokenData,
@@ -14,10 +17,12 @@ from app.api.deps import (
     require_role,
 )
 from app.core.config import get_settings
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import LLMProviderError, NotFoundError
+from app.core.logging import get_logger
 from app.domain.enums import ModelProvider, PromptVersionStatus
 from app.models.feature_flag import FeatureFlag
 from app.models.model_config import ModelConfig
+from app.providers.llm import LLMProviderFactory
 from app.repositories import (
     AuditLogRepository,
     FeatureFlagRepository,
@@ -26,7 +31,50 @@ from app.repositories import (
 )
 
 router = APIRouter()
+logger = get_logger(__name__)
 settings = get_settings()
+
+_SENSITIVE_CONFIG_KEY = re.compile(
+    r"(?:^|[_-])(?:api[_-]?key|secret|token|password|credentials?|authorization)(?:$|[_-])",
+    re.IGNORECASE,
+)
+
+
+def _contains_sensitive_config_key(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(
+            _SENSITIVE_CONFIG_KEY.search(str(key)) or _contains_sensitive_config_key(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, list):
+        return any(_contains_sensitive_config_key(item) for item in value)
+    return False
+
+
+def _redact_sensitive_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: (
+                "[REDACTED]"
+                if _SENSITIVE_CONFIG_KEY.search(str(key))
+                else _redact_sensitive_value(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_sensitive_value(item) for item in value]
+    return value
+
+
+def _redact_sensitive_config(value: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: (
+            "[REDACTED]"
+            if _SENSITIVE_CONFIG_KEY.search(str(key))
+            else _redact_sensitive_value(item)
+        )
+        for key, item in value.items()
+    }
 
 
 class ModelConfigResponse(BaseModel):
@@ -35,9 +83,16 @@ class ModelConfigResponse(BaseModel):
     model_name: str
     model_version: str
     role: str
-    config: dict
+    config: dict[str, Any]
     is_active: bool
     is_default: bool
+
+    @field_validator("config", mode="before")
+    @classmethod
+    def redact_config_credentials(cls, value: Any) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            raise ValueError("Model configuration must be an object")
+        return _redact_sensitive_config(value)
 
     class Config:
         from_attributes = True
@@ -48,8 +103,62 @@ class ModelConfigCreate(BaseModel):
     model_name: str
     model_version: str
     role: str
-    config: dict = {}
+    config: dict[str, Any] = Field(default_factory=dict)
     is_default: bool = False
+
+    @field_validator("config")
+    @classmethod
+    def reject_config_credentials(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if _contains_sensitive_config_key(value):
+            raise ValueError(
+                "Provider credentials must be configured through server environment settings"
+            )
+        return value
+
+
+class ModelConnectionTestRequest(BaseModel):
+    provider: Literal["openai", "anthropic", "google", "openai_compatible", "ollama"]
+    model_name: str = Field(min_length=1, max_length=100)
+
+
+class ModelConnectionTestResponse(BaseModel):
+    provider: str
+    model_name: str
+    status: Literal["connected"] = "connected"
+    latency_ms: int
+
+
+@router.post(
+    "/models/test-connection",
+    response_model=ModelConnectionTestResponse,
+)
+async def test_model_connection(
+    request: ModelConnectionTestRequest,
+    _current_user: TokenData = Depends(require_role(["admin", "safety_engineer"])),
+):
+    """Make a small live request using role-specific server-side credentials."""
+    started_at = perf_counter()
+    try:
+        provider = LLMProviderFactory.create_configured_provider(
+            request.provider,
+            request.model_name,
+            timeout=15,
+        )
+        await provider.complete("Reply with OK.", temperature=0, max_tokens=8)
+    except LLMProviderError as error:
+        logger.warning(
+            "model_connection_test_failed",
+            provider=request.provider,
+            model=request.model_name,
+            code=error.code,
+        )
+        raise HTTPException(status_code=error.status_code, detail=error.message) from error
+
+    return ModelConnectionTestResponse(
+        provider=request.provider,
+        model_name=request.model_name,
+        latency_ms=int((perf_counter() - started_at) * 1000),
+    )
 
 
 class PromptVersionResponse(BaseModel):

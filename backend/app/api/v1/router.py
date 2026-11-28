@@ -11,6 +11,7 @@ from app.api.v1 import (
     health,
     matrices,
     mcp,
+    rag,
     redteam,
     regressions,
     reports,
@@ -44,6 +45,7 @@ api_router.include_router(reports.router, prefix="/reports", tags=["reports"])
 api_router.include_router(settings.router, prefix="/settings", tags=["settings"])
 api_router.include_router(guardrails.router, prefix="/guardrails", tags=["guardrails"])
 api_router.include_router(mcp.router, prefix="/mcp", tags=["mcp"])
+api_router.include_router(rag.router, prefix="/rag", tags=["rag"])
 api_router.include_router(code_scanning_router, prefix="/code-scan", tags=["code-scanning"])
 api_router.include_router(security.router, prefix="/security", tags=["security"])
 api_router.include_router(analytics.router, prefix="/analytics", tags=["analytics"])
