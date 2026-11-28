@@ -71,8 +71,8 @@ def health_check_dependencies():
             try:
                 await session.execute("SELECT 1")
                 checks["database"] = True
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("health_check_database_failed", error=str(e))
 
         import redis
 
@@ -80,8 +80,8 @@ def health_check_dependencies():
             r = redis.from_url(settings.REDIS_URL)
             r.ping()
             checks["redis"] = True
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("health_check_redis_failed", error=str(e))
 
         import chromadb
 
@@ -89,8 +89,8 @@ def health_check_dependencies():
             client = chromadb.HttpClient(host=settings.CHROMA_HOST, port=settings.CHROMA_PORT)
             client.heartbeat()
             checks["chromadb"] = True
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("health_check_chromadb_failed", error=str(e))
 
         import boto3
 
@@ -98,8 +98,8 @@ def health_check_dependencies():
             client = boto3.client("s3", endpoint_url=settings.S3_ENDPOINT_URL)
             client.head_bucket(Bucket=settings.S3_BUCKET)
             checks["minio"] = True
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("health_check_minio_failed", error=str(e))
 
         logger.info("health_check_completed", checks=checks)
         return checks

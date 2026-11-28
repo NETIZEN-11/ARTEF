@@ -23,6 +23,7 @@ celery_app.conf.update(
     task_eager_propagates=settings.CELERY_TASK_ALWAYS_EAGER,  # surface errors in dev/tests
     task_routes={
         "app.workers.evaluation_tasks.*": {"queue": "evaluation"},
+        "app.workers.matrix_tasks.*": {"queue": "evaluation"},
         "app.workers.redteam_tasks.*": {"queue": "redteam"},
         "app.workers.maintenance_tasks.*": {"queue": "maintenance"},
     },

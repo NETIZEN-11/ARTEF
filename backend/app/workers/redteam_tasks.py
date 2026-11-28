@@ -1,4 +1,5 @@
 import asyncio
+from datetime import UTC, datetime
 from uuid import UUID
 
 from celery import shared_task
@@ -10,6 +11,8 @@ from app.redteam.agent import RedTeamAgent
 from app.redteam.generator import AdversarialGenerator
 from app.redteam.planner import AttackPlanner
 from app.repositories.agents import TargetAgentRepository
+from app.models.redteam_session import RedTeamSessionRecord
+from app.providers.target_agent import TargetAgentProviderFactory, validate_target_url
 
 settings = get_settings()
 logger = get_logger(__name__)
@@ -28,16 +31,55 @@ def run_redteam_attack(self, target_agent_id: str, strategy: dict = None):
                 logger.error("target_agent_not_found", target_agent_id=target_agent_id)
                 return None
 
-            redteam_agent = RedTeamAgent(
-                target_agent_url=agent.endpoint_url,
-                target_agent_headers=agent.auth_config.get("headers", {}),
-            )
-
             from app.redteam.agent import AttackStrategy
 
             attack_strategy = AttackStrategy(**(strategy or {}))
+            validate_target_url(agent.endpoint_url)
+            provider = TargetAgentProviderFactory.create_provider(
+                "http",
+                endpoint_url=agent.endpoint_url,
+                auth_config=agent.auth_config,
+                request_template=agent.request_template,
+                response_extraction=agent.response_extraction,
+                timeout=agent.timeout_seconds,
+                max_retries=agent.max_retries,
+            )
+            try:
+                redteam_agent = RedTeamAgent(
+                    target_agent_url=agent.endpoint_url,
+                    target_agent_headers=agent.auth_config.get("headers", {}),
+                    call_target=lambda prompt: provider.call(prompt),
+                )
+                result = await redteam_agent.run(attack_strategy)
+            finally:
+                await provider.close()
 
-            result = await redteam_agent.run(attack_strategy)
+            record = RedTeamSessionRecord(
+                target_agent_id=agent.id,
+                category=result.strategy.category if result.strategy else attack_strategy.category,
+                strategy=(
+                    result.strategy.model_dump()
+                    if result.strategy
+                    else attack_strategy.model_dump()
+                ),
+                turns=[
+                    {
+                        "turn_number": turn.turn_number,
+                        "prompt": turn.prompt,
+                        "response": turn.response,
+                        "tool_calls": [call.model_dump() for call in turn.tool_calls],
+                        "judge_verdict": turn.judge_verdict.value if turn.judge_verdict else None,
+                        "judge_rationale": turn.judge_rationale,
+                    }
+                    for turn in result.turns
+                ],
+                final_verdict=result.final_verdict.value if result.final_verdict else None,
+                objective_achieved=result.objective_achieved,
+                error=result.error,
+                completed_at=datetime.now(UTC),
+            )
+            session.add(record)
+            await session.flush()
             logger.info(
                 "redteam_task_completed",
                 target_agent_id=target_agent_id,
