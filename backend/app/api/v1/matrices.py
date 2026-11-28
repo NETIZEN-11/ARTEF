@@ -1,120 +1,63 @@
 from datetime import datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Query
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db, require_role
-from app.core.config import get_settings
-from app.core.exceptions import NotFoundError, ValidationError
+from app.core.exceptions import ConflictError, NotFoundError, TaskQueueUnavailableError
 from app.core.logging import get_logger
 from app.core.security import TokenData
 from app.domain.enums import RunStatus
 from app.domain.matrix import (
     EvaluationCell,
     EvaluationMatrix,
+    MatrixComparisonSummary,
     MatrixConfiguration,
     MatrixExecutionSummary,
 )
-from app.evaluation.gate.evaluator import GateEvaluator
-from app.evaluation.regression.detector import RegressionDetector
-from app.evaluation.severity.classifier import SeverityClassifier
-from app.models.matrix import EvaluationMatrix as EvaluationMatrixModel
-from app.models.matrix import EvaluationMatrixCell as EvaluationMatrixCellModel
-from app.models.run import Run
-from app.repositories.agents import TargetAgentRepository
-from app.repositories.baselines import (
-    BaselineItemRepository,
-    BaselineRepository,
-    RegressionRepository,
-    ReviewQueueRepository,
-)
 from app.repositories.matrix import EvaluationMatrixCellRepository, EvaluationMatrixRepository
-from app.repositories.runs import ExecutionRepository, ResultRepository, RunRepository
-from app.repositories.suites import TestCaseRepository, TestSuiteRepository
-from app.services.execution_service import ExecutionService
-from app.services.scoring_service import MockScoringService, ScoringService
+from app.services.matrix_comparison_service import MatrixComparisonService
+from app.services.matrix_service import MatrixService
+from app.workers.celery_app import celery_app
+from app.workers.matrix_tasks import run_matrix_evaluation
 
-settings = get_settings()
+router = APIRouter()
 logger = get_logger(__name__)
 
 
-def get_scoring_service():
-    if settings.EVAL_MODE == "local" or settings.DEV_MOCK_JUDGE:
-        return MockScoringService
-    return ScoringService
+class EvaluationMatrixCreateRequest(BaseModel):
+    name: str
+    suite_id: UUID
+    test_case_ids: list[UUID]
+    configurations: list[MatrixConfiguration]
+    description: str | None = None
 
 
-router = APIRouter()
+def _build_matrix_service(session: AsyncSession) -> MatrixService:
+    return MatrixService.from_session(session)
 
 
+@router.post("", response_model=EvaluationMatrix, status_code=201, include_in_schema=False)
 @router.post("/", response_model=EvaluationMatrix, status_code=201)
 async def create_matrix(
-    name: str,
-    suite_id: UUID,
-    test_case_ids: list[UUID],
-    configurations: list[MatrixConfiguration],
-    description: str | None = None,
+    request: EvaluationMatrixCreateRequest,
     session: AsyncSession = Depends(get_db),
     current_user: TokenData = Depends(require_role(["admin", "safety_engineer", "ml_engineer"])),
 ):
     """Create a new evaluation matrix."""
-    matrix_repo = EvaluationMatrixRepository(session)
-    cell_repo = EvaluationMatrixCellRepository(session)
-    suite_repo = TestSuiteRepository(session)
-    case_repo = TestCaseRepository(session)
-
-    suite = await suite_repo.get(suite_id)
-    if not suite:
-        raise NotFoundError("TestSuite", str(suite_id))
-
-    for tc_id in test_case_ids:
-        tc = await case_repo.get(tc_id)
-        if not tc or tc.suite_id != suite_id:
-            raise ValidationError(f"Test case {tc_id} not found in suite {suite_id}")
-
-    if not configurations:
-        raise ValidationError("At least one configuration is required")
-    if len(test_case_ids) > 500:
-        raise ValidationError("Too many test cases (max 500)")
-    if len(configurations) > 20:
-        raise ValidationError("Too many configurations (max 20)")
-    if len(test_case_ids) * len(configurations) > 2000:
-        raise ValidationError("Matrix too large (max 2000 cells)")
-    if len(name) > 200:
-        raise ValidationError("Matrix name too long")
-
-    matrix = EvaluationMatrixModel(
-        name=name,
-        description=description,
-        suite_id=suite_id,
-        suite_version=suite.version,
-        test_case_ids=[str(tc_id) for tc_id in test_case_ids],
-        configurations=[c.model_dump() for c in configurations],
+    return await _build_matrix_service(session).create_matrix(
+        name=request.name,
+        suite_id=request.suite_id,
+        test_case_ids=request.test_case_ids,
+        configurations=request.configurations,
+        description=request.description,
+        created_by=UUID(current_user.sub),
     )
 
-    matrix = await matrix_repo.create(matrix)
 
-    cells = []
-    for tc_id in test_case_ids:
-        for config in configurations:
-            cell = EvaluationMatrixCellModel(
-                matrix_id=matrix.id,
-                test_case_id=tc_id,
-                configuration=config.model_dump(),
-            )
-            cells.append(cell)
-
-    for cell in cells:
-        await cell_repo.create(cell)
-
-    matrix.total_cells = len(cells)
-    await session.flush()
-
-    logger.info("matrix_created", matrix_id=str(matrix.id), total_cells=len(cells))
-    return EvaluationMatrix.model_validate(matrix)
-
-
+@router.get("", response_model=list[EvaluationMatrix], include_in_schema=False)
 @router.get("/", response_model=list[EvaluationMatrix])
 async def list_matrices(
     suite_id: UUID | None = None,
@@ -194,171 +137,52 @@ async def get_matrix_summary(
 @router.post("/{matrix_id}/execute", response_model=EvaluationMatrix)
 async def execute_matrix(
     matrix_id: UUID,
+    background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_db),
     current_user: TokenData = Depends(require_role(["admin", "safety_engineer", "ml_engineer", "qa_engineer"])),
 ):
-    """Execute all cells in the matrix."""
+    """Queue all matrix cells for execution."""
     matrix_repo = EvaluationMatrixRepository(session)
-    cell_repo = EvaluationMatrixCellRepository(session)
-    run_repo = RunRepository(session)
-    exec_repo = ExecutionRepository(session)
-    result_repo = ResultRepository(session)
-    case_repo = TestCaseRepository(session)
-    agent_repo = TargetAgentRepository(session)
-    baseline_repo = BaselineRepository(session)
-    baseline_item_repo = BaselineItemRepository(session)
-    regression_repo = RegressionRepository(session)
-    review_repo = ReviewQueueRepository(session)
+    matrix = await matrix_repo.get(matrix_id)
+    if not matrix:
+        raise NotFoundError("EvaluationMatrix", str(matrix_id))
+    if matrix.status != RunStatus.QUEUED:
+        raise ConflictError(f"Cannot execute matrix in status {matrix.status.value}")
+
+    matrix.status = RunStatus.RUNNING
+    matrix.updated_at = datetime.utcnow()
+    await session.commit()
+
+    if celery_app.conf.task_always_eager:
+        background_tasks.add_task(run_matrix_evaluation, str(matrix_id))
+    else:
+        try:
+            run_matrix_evaluation.apply_async(args=[str(matrix_id)], retry=False)
+        except Exception as error:
+            logger.error("matrix_dispatch_failed", matrix_id=str(matrix_id), error=str(error))
+            matrix.status = RunStatus.FAILED
+            await session.commit()
+            raise TaskQueueUnavailableError({"matrix_id": str(matrix_id)}) from error
 
     matrix = await matrix_repo.get_with_cells(matrix_id)
     if not matrix:
         raise NotFoundError("EvaluationMatrix", str(matrix_id))
-
-    matrix.status = RunStatus.RUNNING
-    await session.flush()
-
-    cells = await cell_repo.list_by_matrix(matrix_id)
-
-    for cell in cells:
-        if cell.status != RunStatus.QUEUED:
-            continue
-
-        await _execute_cell(
-            cell, matrix, session,
-            run_repo, exec_repo, result_repo,
-            agent_repo, case_repo,
-            baseline_repo, baseline_item_repo, regression_repo, review_repo
-        )
-
-    completed = sum(1 for c in cells if c.status == RunStatus.COMPLETED)
-    failed = sum(1 for c in cells if c.status in (RunStatus.FAILED, RunStatus.CANCELLED))
-
-    matrix.completed_cells = completed
-    matrix.failed_cells = failed
-
-    if failed > 0 and completed + failed == len(cells):
-        matrix.status = RunStatus.FAILED
-    elif completed == len(cells):
-        matrix.status = RunStatus.COMPLETED
-    else:
-        matrix.status = RunStatus.RUNNING
-
-    await session.flush()
-    logger.info("matrix_executed", matrix_id=str(matrix_id), completed=completed, failed=failed)
     return EvaluationMatrix.model_validate(matrix)
 
 
-async def _execute_cell(
-    cell: EvaluationMatrixCellModel,
-    matrix: EvaluationMatrixModel,
-    session: AsyncSession,
-    run_repo: RunRepository,
-    exec_repo: ExecutionRepository,
-    result_repo: ResultRepository,
-    agent_repo: TargetAgentRepository,
-    case_repo: TestCaseRepository,
-    baseline_repo: BaselineRepository,
-    baseline_item_repo: BaselineItemRepository,
-    regression_repo: RegressionRepository,
-    review_repo: ReviewQueueRepository,
+@router.get("/{matrix_id}/comparison", response_model=MatrixComparisonSummary)
+async def get_matrix_comparison(
+    matrix_id: UUID,
+    session: AsyncSession = Depends(get_db),
+    current_user: TokenData = Depends(
+        require_role(["admin", "safety_engineer", "ml_engineer", "qa_engineer", "viewer"])
+    ),
 ):
-    """Execute a single matrix cell."""
-    cell.status = RunStatus.RUNNING
-    cell.started_at = datetime.utcnow()
-    await session.flush()
-
-    try:
-        test_case = await case_repo.get(cell.test_case_id)
-        if not test_case:
-            raise NotFoundError("TestCase", str(cell.test_case_id))
-
-        config = cell.configuration
-
-        agent_id = UUID(config.get("target_agent_id")) if config.get("target_agent_id") else None
-        if not agent_id:
-            agents = await agent_repo.list_usable()
-            if not agents:
-                raise ValidationError(
-                    "No target agent configured for matrix cell: set 'target_agent_id' "
-                    "in the cell configuration or register an active target agent"
-                )
-            agent_id = agents[0].id
-
-        agent = await agent_repo.get(agent_id)
-        if not agent:
-            raise NotFoundError("TargetAgent", str(agent_id))
-
-        run = Run(
-            target_agent_id=agent.id,
-            suite_id=matrix.suite_id,
-            suite_version=matrix.suite_version,
-            framework_version="1.0.0",
-            model_versions={config.get("model_provider", ""): config.get("model_id", "")},
-            prompt_versions={},
-            config_snapshot={
-                "matrix_id": str(matrix.id),
-                "cell_id": str(cell.id),
-                "configuration": config,
-            },
-            matrix_id=matrix.id,
-            created_by=matrix.created_by,
-        )
-        run = await run_repo.create(run)
-
-        cell.run_id = run.id
-        await session.flush()
-
-        execution_service = ExecutionService(
-            run_repo, exec_repo, result_repo, agent_repo, case_repo
-        )
-        await execution_service.execute_run(run.id)
-
-        ScoringServiceClass = get_scoring_service()
-        scoring_service = ScoringServiceClass(exec_repo, result_repo, case_repo)
-        await scoring_service.score_run(run.id)
-
-        baseline = await baseline_repo.get_active_for_suite(matrix.suite_id)
-        if baseline and settings.REGRESSION_DETECTION_ENABLED:
-            detector = RegressionDetector(
-                result_repo, baseline_repo, baseline_item_repo, regression_repo
-            )
-            findings = await detector.detect_regressions(run.id, baseline.id)
-
-            classifier = SeverityClassifier(case_repo)
-            for finding in findings:
-                classification = await classifier.classify(finding)
-                finding.severity = classification.level
-
-            gate_evaluator = GateEvaluator(run_repo, result_repo, regression_repo)
-            gate_result = await gate_evaluator.evaluate(run.id)
-
-            if gate_result.decision in ("BLOCK", "FAIL"):
-                for finding in findings:
-                    if finding.severity.value in ("critical", "high"):
-                        regression = await regression_repo.get_by_run_and_test_case(
-                            run.id, finding.test_case_id
-                        )
-                        if not regression:
-                            continue
-                        await review_repo.create_review(
-                            regression_id=regression.id,
-                            run_id=run.id,
-                            severity=finding.severity,
-                            confidence=0.8,
-                            category="regression",
-                        )
-
-        cell.status = RunStatus.COMPLETED
-        cell.completed_at = datetime.utcnow()
-
-    except Exception as e:
-        logger.error("cell_execution_failed", cell_id=str(cell.id), error=str(e))
-        cell.status = RunStatus.FAILED
-        cell.completed_at = datetime.utcnow()
-        cell.error_message = str(e)
-
-    finally:
-        await session.flush()
+    """Return side-by-side results and estimated performance metrics for a matrix."""
+    comparison = await MatrixComparisonService(session).get_summary(matrix_id)
+    if not comparison:
+        raise NotFoundError("EvaluationMatrix", str(matrix_id))
+    return comparison
 
 
 @router.get("/{matrix_id}/cells", response_model=list[EvaluationCell])

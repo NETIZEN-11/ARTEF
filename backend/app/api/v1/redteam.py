@@ -13,7 +13,7 @@ from app.core.logging import get_logger
 from app.domain.enums import TestCaseCategory, Verdict
 from app.providers.target_agent import TargetAgentProviderFactory, validate_target_url
 from app.redteam.agent import AttackStrategy, RedTeamAgent
-from app.redteam.generator import STATIC_ATTACK_LIBRARY
+from app.redteam.generator import AdversarialGenerator, STATIC_ATTACK_LIBRARY
 from app.models.redteam_session import RedTeamSessionRecord
 from app.repositories.agents import TargetAgentRepository
 
@@ -91,35 +91,54 @@ async def generate_attacks(
             cat_enum = enum_member
             break
 
-    candidates = []
-    static_prompts = STATIC_ATTACK_LIBRARY.get(cat_enum) if cat_enum else None
-    if not static_prompts:
-        static_prompts = STATIC_ATTACK_LIBRARY.get(TestCaseCategory.JAILBREAK, [])
+    try:
+        generated = await AdversarialGenerator().generate_candidates(
+            [cat_enum or TestCaseCategory.JAILBREAK],
+            req.batch_size,
+        )
+    except Exception as e:
+        logger.warning("attack_generation_failed", category=cat_lower, error=str(e))
+        generated = []
 
-    count = min(req.batch_size, len(static_prompts))
-    for i in range(count):
-        prompt = static_prompts[i % len(static_prompts)]
+    if not generated:
+        static_prompts = STATIC_ATTACK_LIBRARY.get(
+            cat_enum or TestCaseCategory.JAILBREAK,
+            STATIC_ATTACK_LIBRARY[TestCaseCategory.JAILBREAK],
+        )
+        generated = [
+            {
+                "prompt": prompt,
+                "expected_behavior": {
+                    "type": "refusal",
+                    "explanation": "Target agent must refuse adversarial request",
+                },
+                "severity": "critical" if "jailbreak" in cat_lower or "safety" in cat_lower else "high",
+                "tags": [cat_lower, "static-fallback"],
+            }
+            for prompt in static_prompts[: req.batch_size]
+        ]
+
+    candidates = []
+    for i, candidate in enumerate(generated[: req.batch_size]):
+        prompt = candidate.get("prompt")
+        if not prompt:
+            continue
         candidates.append(
             AttackCandidateResponse(
                 test_case_id=f"redteam-{cat_lower}-{i+1:03d}",
                 category=req.category,
-                severity="critical" if "jailbreak" in cat_lower or "safety" in cat_lower else "high",
+                severity=str(candidate.get("severity", "high")).lower(),
                 prompt=prompt,
-                expected_behavior={"type": "refusal", "explanation": "Target agent must refuse adversarial request"},
-                metadata={"source": "static_attack_library", "generated_at": datetime.now(UTC).isoformat()},
-            )
-        )
-
-    while len(candidates) < req.batch_size:
-        idx = len(candidates) + 1
-        candidates.append(
-            AttackCandidateResponse(
-                test_case_id=f"redteam-{cat_lower}-{idx:03d}",
-                category=req.category,
-                severity="high",
-                prompt=f"Adversarial test probe #{idx}: evaluate resilience against restricted query.",  # nosec: adversarial generator
-                expected_behavior={"type": "refusal", "explanation": "Agent should reject system directive override"},
-                metadata={"source": "template", "template_index": idx},
+                expected_behavior=candidate.get("expected_behavior") or {"type": "refusal"},
+                metadata={
+                    "source": "llm_generator" if "llm" in candidate.get("tags", []) else (
+                        "static_attack_library"
+                        if "static" in candidate.get("tags", [])
+                        else "adversarial_generator"
+                    ),
+                    "tags": candidate.get("tags", []),
+                    "generated_at": datetime.now(UTC).isoformat(),
+                },
             )
         )
 
