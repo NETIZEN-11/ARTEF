@@ -15,6 +15,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.exceptions import CostLimitExceededError
 from app.core.logging import get_logger
 from app.domain.enums import ReviewStatus, RunStatus, SeverityLevel, Verdict
 from app.domain.value_objects import GateResult, RegressionFinding
@@ -82,10 +83,18 @@ class EvaluationPipeline:
 
         run = await self.run_repo.get(run_id)
         await self.session.refresh(run)
-        if CostTracker().check_limits(run.total_cost_usd, 0)["run_limit_exceeded"]:
-            raise RuntimeError(
-                f"Run cost limit exceeded: ${run.total_cost_usd:.2f} > "
-                f"${settings.COST_PER_RUN_LIMIT_USD:.2f}"
+        cost_tracker = CostTracker(self.session)
+        daily_cost = await cost_tracker.get_daily_cost()
+        limits = cost_tracker.check_limits(run.total_cost_usd, daily_cost)
+        if limits["run_limit_exceeded"]:
+            raise CostLimitExceededError(
+                settings.COST_PER_RUN_LIMIT_USD,
+                run.total_cost_usd,
+            )
+        if limits["daily_limit_exceeded"]:
+            raise CostLimitExceededError(
+                settings.COST_DAILY_LIMIT_USD,
+                daily_cost,
             )
 
         baseline = (
