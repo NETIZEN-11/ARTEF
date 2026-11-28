@@ -1,14 +1,15 @@
 import type { Metadata } from "next";
 import { Inter } from "next/font/google";
 import "./globals.css";
+import "./design-system.css";
 import { Providers } from "./providers";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
 const inter = Inter({ subsets: ["latin"] });
 
 export const metadata: Metadata = {
-  title: "ARTEF — OJT Project | Harish R S & Nitesh Singh",
-  description: "Agent Red-Teaming Framework (ARTEF) — OJT Project by Harish R S & Nitesh Singh (2026). Continuous assurance platform for AI/LLM agent evaluation.",
+  title: "ARTEF — AI Security & Evaluation",
+  description: "Continuous evaluation, security testing, and release assurance for AI agents.",
   icons: {
     icon: "/favicon.svg",
     shortcut: "/favicon.svg",

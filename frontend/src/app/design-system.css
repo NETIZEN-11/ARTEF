@@ -1,0 +1,90 @@
+:root {
+  --background: 220 20% 98%;
+  --foreground: 224 32% 14%;
+  --card: 0 0% 100%;
+  --card-foreground: 224 32% 14%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 224 32% 14%;
+  --primary: 244 72% 58%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 220 16% 94%;
+  --secondary-foreground: 224 28% 22%;
+  --muted: 220 18% 95%;
+  --muted-foreground: 220 10% 45%;
+  --accent: 244 75% 96%;
+  --accent-foreground: 244 62% 44%;
+  --destructive: 0 68% 50%;
+  --destructive-foreground: 0 0% 100%;
+  --border: 220 16% 90%;
+  --input: 220 16% 88%;
+  --ring: 244 72% 58%;
+  --radius: 0.75rem;
+  --success: 153 58% 36%;
+  --success-foreground: 0 0% 100%;
+  --warning: 35 86% 45%;
+  --warning-foreground: 0 0% 100%;
+  --info: 202 78% 45%;
+  --info-foreground: 0 0% 100%;
+}
+
+.dark {
+  --background: 225 24% 9%;
+  --foreground: 220 18% 94%;
+  --card: 225 22% 12%;
+  --card-foreground: 220 18% 94%;
+  --popover: 225 22% 12%;
+  --popover-foreground: 220 18% 94%;
+  --primary: 244 82% 72%;
+  --primary-foreground: 232 28% 12%;
+  --secondary: 224 18% 19%;
+  --secondary-foreground: 220 18% 92%;
+  --muted: 224 18% 17%;
+  --muted-foreground: 220 12% 65%;
+  --accent: 244 34% 20%;
+  --accent-foreground: 244 88% 82%;
+  --destructive: 0 58% 43%;
+  --destructive-foreground: 0 0% 100%;
+  --border: 224 16% 22%;
+  --input: 224 16% 25%;
+  --ring: 244 82% 72%;
+  --success: 153 54% 46%;
+  --success-foreground: 225 24% 9%;
+  --warning: 38 88% 58%;
+  --warning-foreground: 225 24% 9%;
+  --info: 202 82% 62%;
+  --info-foreground: 225 24% 9%;
+}
+
+body {
+  min-width: 320px;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  color: hsl(var(--primary-foreground));
+  background: hsl(var(--primary));
+}
+
+main.dashboard-main h1 {
+  color: hsl(var(--foreground));
+  font-size: clamp(1.5rem, 2vw, 1.875rem);
+  font-weight: 650;
+  letter-spacing: -0.035em;
+  line-height: 1.2;
+}
+
+main.dashboard-main h1 + p {
+  margin-top: 0.4rem;
+  color: hsl(var(--muted-foreground));
+}
+
+.recharts-cartesian-axis-tick text {
+  fill: hsl(var(--muted-foreground));
+  font-size: 0.7rem;
+}
+
+.recharts-cartesian-axis-line,
+.recharts-cartesian-axis-tick-line,
+.recharts-cartesian-grid line {
+  stroke: hsl(var(--border));
+}
