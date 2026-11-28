@@ -1,11 +1,11 @@
 """Circuit Breaker pattern implementation for external provider failures."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any, TypeVar
+from typing import Any, TypeVar, overload
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
@@ -50,7 +50,15 @@ class CircuitBreaker:
         self.stats = CircuitBreakerStats()
         self._lock = asyncio.Lock()
 
-    async def call(self, func: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    @overload
+    async def call(
+        self, func: Callable[..., Awaitable[T]], *args: Any, **kwargs: Any
+    ) -> T: ...
+
+    @overload
+    async def call(self, func: Callable[..., T], *args: Any, **kwargs: Any) -> T: ...
+
+    async def call(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Execute function with circuit breaker protection."""
         async with self._lock:
             if self.state == CircuitState.OPEN:
