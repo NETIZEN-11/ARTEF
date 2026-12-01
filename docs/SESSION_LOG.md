@@ -2,25 +2,24 @@
 
 Live log of work on this repository (times in IST). Read CURRENT STATE and NEXT STEPS first.
 
-## CURRENT STATE (2026-11-20 IST)
+## CURRENT STATE (2026-12-01 20:35 IST)
 
 - Branch `fix/remove-placeholder-data` (fork `Harishrs2006/ARTEF`), merged with the latest
-  `NETIZEN-11/main` (722306f). PR #4 open: https://github.com/NETIZEN-11/ARTEF/pull/4
-- Merged earlier: PR #1 (core pipeline), PR #2 (credits), PR #3 (benchmarks, analytics, runs list).
-- Checks on the merged branch: 256 backend tests pass, ruff CI gate passes, frontend
-  typecheck/lint/31 tests/build pass.
-- Local run: `scripts\start_dev.ps1` starts API :8000, demo agents :9005/:9006, website :3002.
-  Login `admin`, password = `SEED_ADMIN_PASSWORD` in `backend\.env` (rotated 2026-10-24).
-- Local database has the suite "Seeded Regressions" for the viva demo.
-- Viva preparation: `docs/VIVA_GUIDE.md`.
+  `NETIZEN-11/main` (98bfea1, compare and RAG pages). PR #4: https://github.com/NETIZEN-11/ARTEF/pull/4
+- Checks on the merged branch: 279 backend tests pass, ruff CI gate passes, frontend
+  typecheck/lint/33 tests/build pass.
+- Local run: open `C:\Users\Harish\ARTEF` (NOT the Desktop copy), run `scripts\start_dev.ps1`:
+  API :8000, demo agents :9005/:9006, website :3002. Login `admin`, password =
+  `SEED_ADMIN_PASSWORD` in `backend\.env`.
+- Local SQLite database migrated to 0005 (a backup of the old file was made first); data kept.
+- Final presentation material: `docs/DEMO_VIDEO_SCRIPT.md` (video script) and `docs/VIVA_GUIDE.md`.
 
 ## NEXT STEPS
 
-1. Get PR #4 reviewed and merged by Nitesh (NETIZEN-11).
-2. Ask Nitesh for the cloud URLs (Vercel frontend, backend host) and whether the cloud admin
-   password that was printed in `scripts/start_dev.ps1` has been changed.
-3. Rehearse the demo in `docs/VIVA_GUIDE.md` section 10 once before the viva.
-4. Optional: live LLM judge with an API key (`EVAL_MODE=provider`), "any keyword" matcher mode.
+1. Record the final video following `docs/DEMO_VIDEO_SCRIPT.md`.
+2. Get PR #4 merged by Nitesh (NETIZEN-11).
+3. The venv editable install had been pointed at a second clone on the Desktop
+   (`OneDrive\Documents\Desktop\ARTEF`); it is back on `C:\Users\Harish\ARTEF`. Use one copy.
 
 ## LOG
 
@@ -40,3 +39,10 @@ Live log of work on this repository (times in IST). Read CURRENT STATE and NEXT 
 - 2026-11-19 14:25 IST: Added docs/VIVA_GUIDE.md (project summary, architecture, flow, run
   steps in VS Code, demo script, 40 practice questions) and this log.
 - 2026-11-20 IST: Opened PR #4 (fix/remove-placeholder-data) into NETIZEN-11/ARTEF:main; asked in the PR to rotate the cloud admin password.
+
+- 2026-12-01 20:35 IST: Merged 22 new upstream commits (compare/RAG pages, MCP config persistence, streaming,
+  MCP protocol forwarding, CLI commands). Combined MCP proxy: real agent forwarding and
+  guardrails kept, Nitesh's saved config/stream/protocol kept, canned "Mock response" replies
+  removed (generated replies need a real LLM provider). Fixed missing `import json` in cli.py.
+  Migrated local DB to 0005. Added docs/DEMO_VIDEO_SCRIPT.md. Login error "Unable to reach the
+  ARTEF API" was the backend not running; start_dev.ps1 verified end to end.

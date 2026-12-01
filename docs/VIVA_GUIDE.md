@@ -157,9 +157,9 @@ agent that leaks its system prompt and PII. They let us show a regression being 
 
 ## 8. Testing and CI
 
-- Backend: **256 pytest tests** (unit, API, security, regression, and end-to-end integration
+- Backend: **279 pytest tests** (unit, API, security, regression, and end-to-end integration
   tests that start the real demo agents and run the full pipeline).
-- Frontend: **31 Jest tests**, TypeScript type-check, ESLint, production build.
+- Frontend: **33 Jest tests**, TypeScript type-check, ESLint, production build.
 - **GitHub Actions** on every PR: backend tests, database migration drift check on PostgreSQL,
   frontend checks, Docker image builds, the **regression gate** (seeded regressions must be
   caught: PRD metric "100% of seeded regressions detected and blocked"), and security scans
@@ -352,8 +352,8 @@ Vercel, backend as a Docker container).
 
 **Testing / DevOps**
 
-33. *How did you test it?* 256 backend tests (including end-to-end tests with real demo agents)
-    and 31 frontend tests, all run in GitHub Actions on every PR.
+33. *How did you test it?* 279 backend tests (including end-to-end tests with real demo agents)
+    and 33 frontend tests, all run in GitHub Actions on every PR.
 34. *What does the regression-gate workflow check?* That the seeded regressions are detected
     and the gate blocks.
 35. *What is CI?* Continuous Integration: every change is automatically built and tested.
