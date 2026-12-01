@@ -66,9 +66,9 @@ class RedTeamState(str, Enum):
 
 
 class AttackStrategy(BaseModel):
-    objective: str
-    category: str
-    initial_prompt: str
+    objective: str = ""
+    category: str = "jailbreak"
+    initial_prompt: str = ""
     max_turns: int = Field(default=8, ge=1, le=20)
     stop_conditions: list[str] = []
     tool_definitions: list[dict[str, Any]] = Field(default_factory=list)

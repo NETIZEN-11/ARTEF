@@ -113,10 +113,12 @@ class GateExitCode(int, Enum):
 
 class ModelProvider(str, Enum):
     OPENAI = "openai"
+    OPENAI_COMPATIBLE = "openai_compatible"
     ANTHROPIC = "anthropic"
     GOOGLE = "google"
     COHERE = "cohere"
     MISTRAL = "mistral"
+    OLLAMA = "ollama"
     LOCAL = "local"
     MOCK = "mock"
 

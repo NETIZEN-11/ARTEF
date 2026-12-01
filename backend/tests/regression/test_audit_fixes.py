@@ -594,11 +594,8 @@ class TestProviderLifecycle:
         from app.core.exceptions import LLMProviderError
         from app.providers.llm import LLMProviderFactory
 
-        # ``EVAL_MODE=local`` in the test settings would otherwise turn every
-        # provider into the mock, so the check is forced here.
-        with patch("app.providers.llm.settings.EVAL_MODE", "provider"):
-            with pytest.raises(LLMProviderError):
-                LLMProviderFactory.create_provider("not-a-provider", "m", "key")
+        with pytest.raises(LLMProviderError):
+            LLMProviderFactory.create_provider("not-a-provider", "m", "key")
 
 
 # ---------------------------------------------------------------------------

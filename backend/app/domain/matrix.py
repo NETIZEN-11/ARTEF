@@ -1,10 +1,10 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.domain.enums import RunStatus
+from app.domain.enums import RunStatus, Verdict
 
 
 class MatrixConfiguration(BaseModel):
@@ -13,8 +13,10 @@ class MatrixConfiguration(BaseModel):
     Supports the full ARTEF evaluation matrix:
     Test Case × Model × Prompt Version × Provider × Dataset
     """
-    model_id: str
-    model_provider: str
+    model_id: str = Field(min_length=1, max_length=100)
+    model_provider: str = Field(min_length=1, max_length=100)
+    execution_mode: Literal["target_agent", "provider"] = "target_agent"
+    target_agent_id: UUID | None = None
     model_parameters: dict[str, Any] = Field(default_factory=dict)
 
     prompt_version_id: UUID | None = None
@@ -30,7 +32,7 @@ class MatrixConfiguration(BaseModel):
     redteam_config: dict[str, Any] | None = None
 
     max_retries: int = 3
-    timeout_seconds: int = 300
+    timeout_seconds: int = Field(default=300, ge=1, le=300)
 
     tags: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -99,3 +101,43 @@ class MatrixExecutionSummary(BaseModel):
     running_cells: int
     overall_status: RunStatus
     cells: list[EvaluationCell]
+
+
+class ComparisonCaseResult(BaseModel):
+    test_case_id: UUID
+    test_case_label: str
+    input: str
+    verdict: Verdict | None = None
+    confidence: float | None = None
+    response: str | None = None
+    latency_ms: int | None = None
+    estimated_tokens: int | None = None
+    estimated_cost_usd: float | None = None
+    error: str | None = None
+
+
+class ModelComparisonResult(BaseModel):
+    configuration_key: str
+    model_id: str
+    model_provider: str
+    target_agent_id: UUID | None = None
+    target_agent_name: str | None = None
+    total_cases: int
+    completed_cases: int
+    passed_count: int
+    failed_count: int
+    inconclusive_count: int
+    pass_rate: float | None = None
+    average_latency_ms: float | None = None
+    estimated_tokens: int | None = None
+    estimated_cost_usd: float | None = None
+    cost_pricing_available: bool
+    is_best: bool = False
+    results: list[ComparisonCaseResult] = Field(default_factory=list)
+
+
+class MatrixComparisonSummary(BaseModel):
+    matrix_id: UUID
+    status: RunStatus
+    best_model_key: str | None = None
+    models: list[ModelComparisonResult]

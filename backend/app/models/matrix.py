@@ -61,7 +61,7 @@ class EvaluationMatrix(Base):
 
     suite: Mapped["TestSuite"] = relationship(back_populates="matrices", lazy="joined")
     cells: Mapped[list["EvaluationMatrixCell"]] = relationship(
-        back_populates="matrix", lazy="dynamic", cascade="all, delete-orphan"
+        back_populates="matrix", lazy="selectin", cascade="all, delete-orphan"
     )
     runs: Mapped[list["Run"]] = relationship(back_populates="matrix", lazy="dynamic")
 

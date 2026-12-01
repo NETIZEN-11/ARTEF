@@ -1,10 +1,13 @@
+import json
 from datetime import datetime
 from uuid import UUID
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.exceptions import NotFoundError, ValidationError
 from app.core.logging import get_logger
-from app.domain.enums import RunStatus
+from app.domain.enums import AgentStatus, RunStatus
 from app.domain.matrix import (
     EvaluationCell,
     EvaluationMatrix,
@@ -17,6 +20,7 @@ from app.evaluation.severity.classifier import SeverityClassifier
 from app.models.matrix import EvaluationMatrix as EvaluationMatrixModel
 from app.models.matrix import EvaluationMatrixCell as EvaluationMatrixCellModel
 from app.models.run import Run
+from app.providers.llm import LLMProviderFactory
 from app.repositories.agents import TargetAgentRepository
 from app.repositories.baselines import (
     BaselineItemRepository,
@@ -41,6 +45,22 @@ def get_scoring_service():
 
 
 class MatrixService:
+    @classmethod
+    def from_session(cls, session: AsyncSession) -> "MatrixService":
+        """Build the service with the repositories required by matrix workflows."""
+        return cls(
+            EvaluationMatrixRepository(session),
+            EvaluationMatrixCellRepository(session),
+            RunRepository(session),
+            TestSuiteRepository(session),
+            TestCaseRepository(session),
+            TargetAgentRepository(session),
+            BaselineRepository(session),
+            BaselineItemRepository(session),
+            RegressionRepository(session),
+            ReviewQueueRepository(session),
+        )
+
     def __init__(
         self,
         matrix_repo: EvaluationMatrixRepository,
@@ -75,25 +95,53 @@ class MatrixService:
         created_by: UUID | str | None = None,
     ) -> EvaluationMatrix:
         """Create a new evaluation matrix."""
+        if not name.strip() or len(name) > 200:
+            raise ValidationError("Matrix name must contain 1-200 characters")
+        if not test_case_ids:
+            raise ValidationError("At least one test case is required")
+        if len(test_case_ids) > 500:
+            raise ValidationError("Too many test cases (max 500)")
+        if not configurations:
+            raise ValidationError("At least one configuration is required")
+        if len(configurations) > 20:
+            raise ValidationError("Too many configurations (max 20)")
+        if len(test_case_ids) * len(configurations) > 2000:
+            raise ValidationError("Matrix too large (max 2000 cells)")
+        if len({str(case_id) for case_id in test_case_ids}) != len(test_case_ids):
+            raise ValidationError("Duplicate test case IDs are not allowed")
+        configuration_keys = {
+            json.dumps(configuration.model_dump(mode="json"), sort_keys=True)
+            for configuration in configurations
+        }
+        if len(configuration_keys) != len(configurations):
+            raise ValidationError("Duplicate matrix configurations are not allowed")
+
         suite = await self.suite_repo.get(suite_id)
         if not suite:
             raise NotFoundError("TestSuite", str(suite_id))
 
         for tc_id in test_case_ids:
             tc = await self.case_repo.get(tc_id)
-            if not tc or tc.suite_id != suite_id:
+            if not tc or str(tc.suite_id) != str(suite_id):
                 raise ValidationError(f"Test case {tc_id} not found in suite {suite_id}")
 
-        if not configurations:
-            raise ValidationError("At least one configuration is required")
-
         for config in configurations:
-            if config.model_id:
-                from app.repositories.settings import ModelConfigRepository
-                model_repo = ModelConfigRepository(self.matrix_repo.session)
-                model = await model_repo.get(UUID(config.model_id))
-                if not model:
-                    raise ValidationError(f"Model config {config.model_id} not found")
+            if config.execution_mode == "provider":
+                if config.target_agent_id:
+                    raise ValidationError(
+                        "Provider execution cannot also specify a target agent"
+                    )
+                LLMProviderFactory.resolve_configuration(config.model_provider)
+            elif config.target_agent_id:
+                agent = await self.agent_repo.get(config.target_agent_id)
+                if (
+                    not agent
+                    or not agent.allowed
+                    or agent.status != AgentStatus.ACTIVE
+                ):
+                    raise ValidationError(
+                        f"Target agent {config.target_agent_id} is missing or not enabled"
+                    )
 
             if config.prompt_version_id:
                 from app.repositories.settings import PromptVersionRepository
@@ -108,7 +156,7 @@ class MatrixService:
             suite_id=suite_id,
             suite_version=suite.version,
             test_case_ids=[str(tc_id) for tc_id in test_case_ids],
-            configurations=[c.model_dump() for c in configurations],
+            configurations=[c.model_dump(mode="json") for c in configurations],
             created_by=created_by,
         )
 
@@ -120,7 +168,7 @@ class MatrixService:
                 cell = EvaluationMatrixCellModel(
                     matrix_id=matrix.id,
                     test_case_id=tc_id,
-                    configuration=config.model_dump(),
+                    configuration=config.model_dump(mode="json"),
                 )
                 cells.append(cell)
 
@@ -129,6 +177,10 @@ class MatrixService:
 
         matrix.total_cells = len(cells)
         await self.matrix_repo.session.flush()
+        matrix_id = UUID(matrix.id)
+        matrix = await self.matrix_repo.get_with_cells(matrix_id)
+        if not matrix:
+            raise NotFoundError("EvaluationMatrix", str(matrix_id))
 
         logger.info("matrix_created", matrix_id=str(matrix.id), total_cells=len(cells))
         return EvaluationMatrix.model_validate(matrix)
@@ -182,21 +234,38 @@ class MatrixService:
             raise NotFoundError("EvaluationMatrix", str(matrix_id))
 
         matrix.status = RunStatus.RUNNING
+        matrix.updated_at = datetime.utcnow()
         await self.matrix_repo.session.flush()
 
         cells = await self.cell_repo.list_by_matrix(matrix_id)
 
+        cells_by_configuration: dict[str, list[EvaluationMatrixCellModel]] = {}
         for cell in cells:
-            if cell.status != RunStatus.QUEUED:
-                continue
+            if cell.status == RunStatus.QUEUED:
+                key = json.dumps(cell.configuration, sort_keys=True)
+                cells_by_configuration.setdefault(key, []).append(cell)
 
-            # A failing cell must not abort the remaining cells: the matrix
-            # would be left permanently wedged in RUNNING with the remaining
-            # cells still QUEUED. The failure is recorded on the cell and the
-            # loop continues.
+        for configuration_cells in cells_by_configuration.values():
+            for cell in configuration_cells:
+                cell.status = RunStatus.RUNNING
+                cell.started_at = datetime.utcnow()
+                cell.updated_at = datetime.utcnow()
+            await self.cell_repo.session.flush()
             try:
-                await self._execute_cell(cell, matrix)
-            except Exception:
+                await self._execute_configuration(configuration_cells, matrix)
+            except Exception as e:
+                logger.error(
+                    "matrix_configuration_failed",
+                    matrix_id=str(matrix.id),
+                    configuration=configuration_cells[0].configuration,
+                    error=str(e),
+                )
+                for cell in configuration_cells:
+                    cell.status = RunStatus.FAILED
+                    cell.completed_at = datetime.utcnow()
+                    cell.error_message = str(e)[:2000]
+                    cell.updated_at = datetime.utcnow()
+                await self.cell_repo.session.flush()
                 continue
 
         completed = sum(1 for c in cells if c.status == RunStatus.COMPLETED)
@@ -212,39 +281,41 @@ class MatrixService:
         else:
             matrix.status = RunStatus.RUNNING
 
+        matrix.updated_at = datetime.utcnow()
         await self.matrix_repo.session.flush()
         logger.info("matrix_executed", matrix_id=str(matrix_id), completed=completed, failed=failed)
         return EvaluationMatrix.model_validate(matrix)
 
-    async def _execute_cell(self, cell: EvaluationMatrixCellModel, matrix: EvaluationMatrixModel):
-        """Execute a single matrix cell."""
-        cell.status = RunStatus.RUNNING
-        cell.started_at = datetime.utcnow()
-        await self.cell_repo.session.flush()
-
+    async def _execute_configuration(
+        self,
+        cells: list[EvaluationMatrixCellModel],
+        matrix: EvaluationMatrixModel,
+    ) -> None:
+        """Run the full suite once for one model configuration."""
+        config = cells[0].configuration
         try:
-            test_case = await self.case_repo.get(cell.test_case_id)
-            if not test_case:
-                raise NotFoundError("TestCase", str(cell.test_case_id))
+            agent = None
+            if config.get("execution_mode", "target_agent") == "provider":
+                LLMProviderFactory.resolve_configuration(config["model_provider"])
+            else:
+                agent_id = UUID(config["target_agent_id"]) if config.get("target_agent_id") else None
+                if not agent_id:
+                    agents = await self.agent_repo.list_usable()
+                    if not agents:
+                        raise ValidationError(
+                            "No target agent configured for matrix cell: set 'target_agent_id' "
+                            "in the cell configuration or register an active target agent"
+                        )
+                    agent_id = agents[0].id
 
-            config = cell.configuration
-
-            agent_id = UUID(config.get("target_agent_id")) if config.get("target_agent_id") else None
-            if not agent_id:
-                agents = await self.agent_repo.list_usable()
-                if not agents:
-                    raise ValidationError(
-                        "No target agent configured for matrix cell: set 'target_agent_id' "
-                        "in the cell configuration or register an active target agent"
-                    )
-                agent_id = agents[0].id
-
-            agent = await self.agent_repo.get(agent_id)
-            if not agent:
-                raise NotFoundError("TargetAgent", str(agent_id))
+                agent = await self.agent_repo.get(agent_id)
+                if not agent:
+                    raise NotFoundError("TargetAgent", str(agent_id))
+                if not agent.allowed or agent.status != AgentStatus.ACTIVE:
+                    raise ValidationError(f"Target agent {agent_id} is not enabled")
 
             run = Run(
-                target_agent_id=agent.id,
+                target_agent_id=agent.id if agent else None,
                 suite_id=matrix.suite_id,
                 suite_version=matrix.suite_version,
                 framework_version=settings.APP_VERSION,
@@ -252,7 +323,8 @@ class MatrixService:
                 prompt_versions={},
                 config_snapshot={
                     "matrix_id": str(matrix.id),
-                    "cell_id": str(cell.id),
+                    "cell_ids": [str(cell.id) for cell in cells],
+                    "test_case_ids": [str(cell.test_case_id) for cell in cells],
                     "configuration": config,
                 },
                 matrix_id=matrix.id,
@@ -260,7 +332,8 @@ class MatrixService:
             )
             run = await self.run_repo.create(run)
 
-            cell.run_id = run.id
+            for cell in cells:
+                cell.run_id = run.id
             await self.cell_repo.session.flush()
 
             from app.repositories.runs import ExecutionRepository, ResultRepository
@@ -308,14 +381,17 @@ class MatrixService:
                                 category="regression",
                             )
 
-            cell.status = RunStatus.COMPLETED
-            cell.completed_at = datetime.utcnow()
+            for cell in cells:
+                cell.status = RunStatus.COMPLETED
+                cell.completed_at = datetime.utcnow()
+                cell.updated_at = datetime.utcnow()
 
         except Exception as e:
-            logger.error("cell_execution_failed", cell_id=str(cell.id), error=str(e))
-            cell.status = RunStatus.FAILED
-            cell.completed_at = datetime.utcnow()
-            cell.error_message = str(e)
+            logger.error(
+                "matrix_configuration_execution_failed",
+                matrix_id=str(matrix.id),
+                error=str(e),
+            )
             raise
 
         finally:

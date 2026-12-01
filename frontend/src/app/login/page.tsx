@@ -188,7 +188,7 @@ function LoginForm() {
                   <div className="text-xs text-blue-800 dark:text-blue-200">
                     <p className="font-medium">Secure Authentication</p>
                     <p className="mt-1 text-blue-700 dark:text-blue-300">
-                      All credentials are encrypted using RS256 JWT tokens
+                      Authentication uses RS256-signed JWTs. Submit credentials only over HTTPS.
                     </p>
                   </div>
                 </div>
@@ -218,7 +218,7 @@ function LoginForm() {
 
           {/* Footer */}
           <p className="text-center text-xs text-muted-foreground">
-            ARTEF — Agent Red-Teaming Framework • OJT 2026 by Harish R S & Nitesh Singh
+            ARTEF — Agent Red-Teaming &amp; Evaluation Framework
           </p>
         </div>
       </div>

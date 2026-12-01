@@ -58,6 +58,7 @@ const notifySessionExpired = () => {
 export const api = axios.create({
   baseURL: API_URL,
   timeout: API_TIMEOUT_MS,
+  withCredentials: true,
   headers: {
     "Content-Type": "application/json",
   },

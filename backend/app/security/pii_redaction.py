@@ -130,10 +130,48 @@ class PIIRedactor:
                         else item
                         for item in value
                     ]
+                elif isinstance(value, tuple):
+                    result[key] = tuple(
+                        self.redact_dict(item) if isinstance(item, dict)
+                        else self.redact(item).redacted_text if isinstance(item, str)
+                        else item
+                        for item in value
+                    )
         else:
             for field in fields_to_redact:
                 if field in result and isinstance(result[field], str):
                     result[field] = self.redact(result[field]).redacted_text
+                elif field in result and isinstance(result[field], dict):
+                    result[field] = self.redact_dict(result[field])
+                elif field in result and isinstance(result[field], list):
+                    result[field] = [
+                        self.redact_dict(item) if isinstance(item, dict)
+                        else self.redact(item).redacted_text if isinstance(item, str)
+                        else item
+                        for item in result[field]
+                    ]
+            # Sensitive values may exist under keys not included in
+            # SENSITIVE_FIELDS. Always scan every remaining string too.
+            for key, value in list(result.items()):
+                if key not in fields_to_redact:
+                    if isinstance(value, str):
+                        result[key] = self.redact(value).redacted_text
+                    elif isinstance(value, dict):
+                        result[key] = self.redact_dict(value)
+                    elif isinstance(value, list):
+                        result[key] = [
+                            self.redact_dict(item) if isinstance(item, dict)
+                            else self.redact(item).redacted_text if isinstance(item, str)
+                            else item
+                            for item in value
+                        ]
+                    elif isinstance(value, tuple):
+                        result[key] = tuple(
+                            self.redact_dict(item) if isinstance(item, dict)
+                            else self.redact(item).redacted_text if isinstance(item, str)
+                            else item
+                            for item in value
+                        )
 
         return result
 

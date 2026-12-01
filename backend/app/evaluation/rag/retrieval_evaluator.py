@@ -41,18 +41,26 @@ class RetrievalEvaluator:
         gt_docs = ground_truth_docs or []
         retrieved_contents = [d.get("content", "") for d in retrieved_docs]
 
-        relevant_docs = 0
-        for doc in retrieved_contents:
-            for gt in gt_docs:
-                if gt.lower() in doc.lower():
-                    relevant_docs += 1
-                    break
+        relevant_docs = sum(
+            1
+            for doc in retrieved_contents
+            if any(gt.lower() in doc.lower() for gt in gt_docs)
+        )
+        matched_ground_truth = {
+            index
+            for index, ground_truth in enumerate(gt_docs)
+            if any(ground_truth.lower() in doc.lower() for doc in retrieved_contents)
+        }
 
         retrieved_count = len(retrieved_docs)
         ground_truth_count = len(gt_docs)
 
         precision = relevant_docs / retrieved_count if retrieved_count > 0 else 0.0
-        recall = relevant_docs / ground_truth_count if ground_truth_count > 0 else 0.0
+        recall = (
+            len(matched_ground_truth) / ground_truth_count
+            if ground_truth_count > 0
+            else 0.0
+        )
         f1 = (
             2 * precision * recall / (precision + recall)
             if (precision + recall) > 0

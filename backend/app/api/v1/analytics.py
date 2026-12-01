@@ -108,10 +108,6 @@ async def get_analytics(
         total_low += r["low_count"] or 0
 
     sorted_days = sorted(runs_by_day.keys())
-    if not sorted_days:
-        for i in range(min(days, 7), -1, -1):
-            d = (datetime.now(UTC) - timedelta(days=i)).strftime("%Y-%m-%d")
-            sorted_days.append(d)
 
     runs_over_time = [{"date": d, "count": runs_by_day.get(d, 0)} for d in sorted_days]
     # Only days that actually ran tests; an empty day is not a 100% pass rate.
@@ -129,12 +125,10 @@ async def get_analytics(
     latency_over_time = [
         {
             "date": d,
-            "latency": round(
-                (sum(latency_by_day[d]) / len(latency_by_day[d])) if latency_by_day.get(d) else 0.0,
-                1,
-            ),
+            "latency": round(sum(latency_by_day[d]) / len(latency_by_day[d]), 1),
         }
         for d in sorted_days
+        if latency_by_day.get(d)
     ]
 
     severity_distribution = [

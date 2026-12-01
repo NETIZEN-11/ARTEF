@@ -18,7 +18,6 @@ type SessionStatus = "unknown" | "authenticated" | "unauthenticated";
 interface AuthState {
   user: User | null;
   accessToken: string | null;
-  refreshToken: string | null;
   isAuthenticated: boolean;
   isLoading: boolean;
   /**
@@ -36,7 +35,7 @@ interface AuthState {
   login: (username: string, password: string) => Promise<void>;
   logout: () => void;
   refreshAccessToken: () => Promise<boolean>;
-  setTokens: (access: string, refresh: string) => void;
+  setTokens: (access: string) => void;
   fetchUser: () => Promise<void>;
   /** Validate the persisted session against the API. Idempotent. */
   restoreSession: () => Promise<void>;
@@ -54,7 +53,6 @@ const getStoredSession = () => {
     return {
       user: null,
       accessToken: null,
-      refreshToken: null,
       isAuthenticated: false,
     };
   }
@@ -64,14 +62,11 @@ const getStoredSession = () => {
     if (raw) {
       const parsed = JSON.parse(raw);
       const st = parsed?.state;
-      if (st?.accessToken) {
-        return {
-          user: st.user || null,
-          accessToken: st.accessToken,
-          refreshToken: st.refreshToken || null,
-          isAuthenticated: true,
-        };
-      }
+      return {
+        user: st?.user || null,
+        accessToken: null,
+        isAuthenticated: false,
+      };
     }
   } catch (e) {
     console.error("Error reading initial auth storage:", e);
@@ -80,15 +75,14 @@ const getStoredSession = () => {
   return {
     user: null,
     accessToken: null,
-    refreshToken: null,
     isAuthenticated: false,
   };
 };
 
 const initialSession = getStoredSession();
 
-// Publish the initial token so the API interceptor can attach it to the very
-// first request, before any component has had a chance to call `set()`.
+// Access tokens are intentionally memory-only; refresh credentials stay in
+// the server-set HttpOnly cookie.
 setAccessToken(initialSession.accessToken);
 
 export const useAuth = create<AuthState>()(
@@ -96,7 +90,6 @@ export const useAuth = create<AuthState>()(
     (set, get) => ({
       user: initialSession.user,
       accessToken: initialSession.accessToken,
-      refreshToken: initialSession.refreshToken,
       isAuthenticated: initialSession.isAuthenticated,
       isLoading: false,
       status: "unknown",
@@ -106,16 +99,18 @@ export const useAuth = create<AuthState>()(
       login: async (username: string, password: string) => {
         set({ isLoading: true });
         try {
-          const response = await api.post("/auth/login", { username, password });
-          const { access_token, refresh_token } = response.data;
+          const response = await api.post(
+            "/auth/login",
+            { username, password },
+            { headers: { "X-Refresh-Token-Cookie": "true" } }
+          );
+          const { access_token } = response.data;
           setAccessToken(access_token);
           set({
             accessToken: access_token,
-            refreshToken: refresh_token,
             isAuthenticated: true,
             status: "authenticated",
             isLoading: false,
-            _lastFetchUserTime: Date.now(),
           });
           await get().fetchUser();
         } catch (err) {
@@ -125,11 +120,13 @@ export const useAuth = create<AuthState>()(
       },
 
       logout: () => {
+        void api
+          .post("/auth/logout", {}, { skipAuthRefresh: true })
+          .catch((error) => console.error("Could not clear the refresh cookie:", error));
         setAccessToken(null);
         set({
           user: null,
           accessToken: null,
-          refreshToken: null,
           isAuthenticated: false,
           isLoading: false,
           status: "unauthenticated",
@@ -150,25 +147,21 @@ export const useAuth = create<AuthState>()(
        * return value to decide whether the original request may be replayed.
        */
       refreshAccessToken: async (): Promise<boolean> => {
-        const { refreshToken } = get();
-        if (!refreshToken) {
-          return false;
-        }
-
         try {
           const response = await api.post(
             "/auth/refresh",
-            { refresh_token: refreshToken },
-            { skipAuthRefresh: true }
+            {},
+            {
+              skipAuthRefresh: true,
+              headers: { "X-Refresh-Token-Cookie": "true" },
+            }
           );
-          const { access_token, refresh_token: newRefreshToken } = response.data;
+          const { access_token } = response.data;
           setAccessToken(access_token);
           set({
             accessToken: access_token,
-            refreshToken: newRefreshToken || refreshToken,
             isAuthenticated: true,
             status: "authenticated",
-            _lastFetchUserTime: Date.now(),
           });
           return true;
         } catch {
@@ -177,14 +170,12 @@ export const useAuth = create<AuthState>()(
         }
       },
 
-      setTokens: (access: string, refresh: string) => {
+      setTokens: (access: string) => {
         setAccessToken(access);
         set({
           accessToken: access,
-          refreshToken: refresh,
           isAuthenticated: true,
           status: "authenticated",
-          _lastFetchUserTime: Date.now(),
         });
       },
 
@@ -204,7 +195,7 @@ export const useAuth = create<AuthState>()(
 
         const now = Date.now();
         // Use cached user data if still valid
-        if (_lastFetchUserTime > 0 && now - _lastFetchUserTime < USER_CACHE_TTL_MS) {
+        if (get().user && _lastFetchUserTime > 0 && now - _lastFetchUserTime < USER_CACHE_TTL_MS) {
           return;
         }
 
@@ -246,14 +237,18 @@ export const useAuth = create<AuthState>()(
           return;
         }
 
-        if (!getAccessToken()) {
-          set({ status: "unauthenticated", isAuthenticated: false, isLoading: false });
-          return;
-        }
-
         set({ isLoading: true, _restoreSessionInProgress: true });
         
         try {
+          if (!getAccessToken() && !(await get().refreshAccessToken())) {
+            set({
+              status: "unauthenticated",
+              isAuthenticated: false,
+              isLoading: false,
+              _restoreSessionInProgress: false,
+            });
+            return;
+          }
           await get().fetchUser();
 
           // `fetchUser` calls `logout()` on a 401, which already sets the
@@ -279,18 +274,20 @@ export const useAuth = create<AuthState>()(
       name: STORAGE_KEY,
       partialize: (state) => ({
         user: state.user,
-        accessToken: state.accessToken,
-        refreshToken: state.refreshToken,
         isAuthenticated: state.isAuthenticated,
       }),
+      version: 1,
+      migrate: (persistedState) => {
+        const previous = persistedState as Partial<AuthState> | undefined;
+        return {
+          user: previous?.user ?? null,
+          accessToken: null,
+          isAuthenticated: false,
+        };
+      },
       onRehydrateStorage: () => (state) => {
-        if (state?.accessToken) {
-          setAccessToken(state.accessToken);
-          useAuth.setState({
-            isAuthenticated: true,
-            isLoading: false,
-          });
-        }
+        setAccessToken(null);
+        if (state) useAuth.setState({ accessToken: null, isAuthenticated: false, isLoading: false });
       },
     }
   )
@@ -310,23 +307,7 @@ onSessionExpired(() => {
  * during render (which several pages do as an auth guard).
  */
 export const getAccessToken = (): string | null => {
-  const storeToken = useAuth.getState().accessToken;
-  if (storeToken) return storeToken;
-
-  if (typeof window !== "undefined") {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        const token = parsed?.state?.accessToken;
-        if (token) {
-          setAccessToken(token);
-          return token;
-        }
-      }
-    } catch {}
-  }
-  return null;
+  return useAuth.getState().accessToken;
 };
 
 export const refreshAccessToken = () => useAuth.getState().refreshAccessToken();

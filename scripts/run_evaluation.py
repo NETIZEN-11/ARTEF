@@ -17,7 +17,7 @@ from app.models.run import Run
 from app.repositories.agents import TargetAgentRepository
 from app.repositories.baselines import BaselineRepository, RegressionRepository
 from app.repositories.runs import ExecutionRepository, ResultRepository, RunRepository
-from app.repositories.suites import TestSuiteRepository
+from app.repositories.suites import TestCaseRepository, TestSuiteRepository
 from app.services.execution_service import ExecutionService
 from app.services.scoring_service import ScoringService
 
@@ -38,6 +38,7 @@ async def run_evaluation(agent_name: str, suite_name: str, baseline_name: str = 
         execution_repo = ExecutionRepository(session)
         result_repo = ResultRepository(session)
         baseline_repo = BaselineRepository(session)
+        case_repo = TestCaseRepository(session)
 
         agent = await agent_repo.get_by_name(agent_name)
         if not agent:
@@ -80,14 +81,14 @@ async def run_evaluation(agent_name: str, suite_name: str, baseline_name: str = 
         print(f"   Run ID: {run.id}")
 
         execution_service = ExecutionService(
-            run_repo, execution_repo, result_repo, agent_repo, suite_repo
+            run_repo, execution_repo, result_repo, agent_repo, case_repo
         )
 
         print("[DIR] Executing tests...")
         await execution_service.execute_run(run.id)
 
         print("[REPORT] Scoring results...")
-        scoring_service = ScoringService(execution_repo, result_repo, suite_repo)
+        scoring_service = ScoringService(execution_repo, result_repo, case_repo)
         await scoring_service.score_run(run.id)
 
         if baseline:

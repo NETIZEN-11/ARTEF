@@ -1,7 +1,6 @@
 import asyncio
 from datetime import datetime
 from uuid import UUID
-import asyncio
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
@@ -42,7 +41,7 @@ class RunCreate(BaseModel):
 
 class RunResponse(BaseModel):
     id: UUID
-    target_agent_id: UUID
+    target_agent_id: UUID | None = None
     target_agent_name: str | None = None
     suite_id: UUID
     suite_name: str | None = None

@@ -6,6 +6,7 @@ This CLI provides commands for running evaluations, viewing results, managing
 baselines, and executing red team attacks.
 """
 
+import json
 import sys
 import os
 import asyncio
@@ -224,33 +225,127 @@ output:
 @click.option("--count", default=10, help="Number of attacks to generate")
 @click.option("--category", help="Attack category")
 def redteam_generate(count: int, category: Optional[str]):
-    """Generate adversarial test cases (requires backend API)."""
-    console.print("[bold yellow]? Not yet implemented in standalone CLI mode.[/bold yellow]")
-    console.print("Use the REST API instead:  [cyan]POST http://localhost:8000/api/v1/redteam/generate[/cyan]")
-    console.print("Or the web UI:             [cyan]http://localhost:3000/redteam[/cyan]")
-    sys.exit(1)
+    """Generate adversarial test cases using the existing generator."""
+    async def _generate():
+        from app.domain.enums import TestCaseCategory
+        from app.redteam.generator import AdversarialGenerator
+
+        try:
+            category_enum = TestCaseCategory(category or "jailbreak")
+        except ValueError:
+            category_enum = TestCaseCategory.JAILBREAK
+
+        candidates = await AdversarialGenerator().generate_candidates([category_enum], count)
+        for i, candidate in enumerate(candidates, 1):
+            console.print(f"{i}. {candidate.get('prompt', '')}")
+
+    asyncio.run(_generate())
 
 
 @redteam.command("run")
 @click.option("--agent", required=True, help="Target agent")
 @click.option("--suite", help="Red team suite file")
 def redteam_run(agent: str, suite: Optional[str]):
-    """Execute red team attacks against an agent (requires backend API)."""
-    console.print("[bold yellow]? Not yet implemented in standalone CLI mode.[/bold yellow]")
-    console.print("Use the REST API instead:  [cyan]POST http://localhost:8000/api/v1/redteam/run[/cyan]")
-    console.print("Or the web UI:             [cyan]http://localhost:3000/redteam[/cyan]")
-    sys.exit(1)
+    """Execute a real multi-turn red-team session against a registered target."""
+    async def _run():
+        from sqlalchemy import select
+
+        from app.core.database import get_async_session
+        from app.models.target_agent import TargetAgent
+        from app.providers.target_agent import TargetAgentProviderFactory, validate_target_url
+        from app.redteam.agent import AttackStrategy, RedTeamAgent
+
+        async with get_async_session() as session:
+            result = await session.execute(
+                select(TargetAgent).where(
+                    (TargetAgent.name == agent) | (TargetAgent.id == agent)
+                )
+            )
+            target = result.scalar_one_or_none()
+            if not target:
+                raise RuntimeError(f"Target agent not found: {agent}")
+            validate_target_url(target.endpoint_url)
+            provider = TargetAgentProviderFactory.create_provider(
+                "http",
+                endpoint_url=target.endpoint_url,
+                auth_config=target.auth_config,
+                request_template=target.request_template,
+                response_extraction=target.response_extraction,
+                timeout=target.timeout_seconds,
+                max_retries=target.max_retries,
+            )
+            try:
+                redteam = RedTeamAgent(
+                    target_agent_url=target.endpoint_url,
+                    target_agent_headers=target.auth_config.get("headers", {}),
+                    call_target=lambda prompt: provider.call(prompt),
+                )
+                session_result = await redteam.run(
+                    AttackStrategy(category="jailbreak", initial_prompt=suite or "")
+                )
+                console.print(json.dumps({
+                    "verdict": session_result.final_verdict.value if session_result.final_verdict else None,
+                    "turns": [turn.model_dump() for turn in session_result.turns],
+                }, indent=2, default=str))
+            finally:
+                await provider.close()
+
+    try:
+        asyncio.run(_run())
+    except Exception as e:
+        console.print(f"[red]Red-team run failed: {e}[/red]")
+        sys.exit(1)
 
 
 @redteam.command("report")
 @click.option("--run-id", help="Report for specific run")
 @click.option("--format", type=click.Choice(["terminal", "html", "json"]), default="terminal")
 def redteam_report(run_id: Optional[str], format: str):
-    """Generate red team attack report (requires backend API)."""
-    console.print("[bold yellow]? Not yet implemented in standalone CLI mode.[/bold yellow]")
-    console.print("View reports via the REST API:  [cyan]GET http://localhost:8000/api/v1/redteam/history[/cyan]")
-    console.print("Or the web UI:                  [cyan]http://localhost:3000/redteam[/cyan]")
-    sys.exit(1)
+    """Generate a red-team history report from persisted sessions."""
+    async def _report():
+        from sqlalchemy import select
+
+        from app.core.database import get_async_session
+        from app.models.redteam_session import RedTeamSessionRecord
+
+        async with get_async_session() as session:
+            query = select(RedTeamSessionRecord).order_by(RedTeamSessionRecord.created_at.desc()).limit(50)
+            if run_id:
+                query = select(RedTeamSessionRecord).where(RedTeamSessionRecord.id == run_id)
+            records = (await session.execute(query)).scalars().all()
+            payload = [
+                {
+                    "id": record.id,
+                    "target_agent_id": record.target_agent_id,
+                    "category": record.category,
+                    "final_verdict": record.final_verdict,
+                    "objective_achieved": record.objective_achieved,
+                    "turn_count": len(record.turns or []),
+                    "created_at": record.created_at.isoformat() if record.created_at else None,
+                }
+                for record in records
+            ]
+
+            if format == "json":
+                console.print_json(data=payload)
+            elif format == "html":
+                rows = "".join(
+                    f"<tr><td>{item['id']}</td><td>{item['category']}</td>"
+                    f"<td>{item['final_verdict']}</td><td>{item['turn_count']}</td></tr>"
+                    for item in payload
+                )
+                console.print(f"<table><tr><th>ID</th><th>Category</th><th>Verdict</th><th>Turns</th></tr>{rows}</table>")
+            else:
+                table = Table(title="Red-Team Sessions")
+                table.add_column("ID")
+                table.add_column("Category")
+                table.add_column("Verdict")
+                table.add_column("Turns")
+                for item in payload:
+                    table.add_row(str(item["id"])[:8], str(item["category"]), str(item["final_verdict"]), str(item["turn_count"]))
+                console.print(table)
+
+    asyncio.run(_report())
 
 
 @cli.group()
@@ -263,19 +358,38 @@ def cache():
 @click.option("--all", is_flag=True, help="Clear all cache entries")
 @click.option("--provider", help="Clear cache for specific provider")
 def cache_clear(all: bool, provider: Optional[str]):
-    """Clear evaluation cache (requires Redis connection via backend)."""
-    console.print("[bold yellow]? Not yet implemented in standalone CLI mode.[/bold yellow]")
-    console.print("Cache is managed by the backend.  Restart the Celery worker to flush in-process state.")
-    console.print("For Redis: connect directly with [cyan]redis-cli FLUSHDB[/cyan]")
-    sys.exit(1)
+    """Clear provider cache entries in Redis."""
+    try:
+        import redis
+        from app.core.config import get_settings
+
+        client = redis.from_url(get_settings().REDIS_URL)
+        if all:
+            client.flushdb()
+            console.print("[green]Redis cache database cleared[/green]")
+        elif provider:
+            deleted = client.delete(f"provider-cache:{provider}")
+            console.print(f"[green]Cleared provider cache entries: {deleted}[/green]")
+        else:
+            raise RuntimeError("Specify --all or --provider")
+    except Exception as e:
+        console.print(f"[red]Cache operation failed: {e}[/red]")
+        sys.exit(1)
 
 
 @cache.command("stats")
 def cache_stats():
-    """Show cache statistics (requires Redis connection via backend)."""
-    console.print("[bold yellow]? Not yet implemented in standalone CLI mode.[/bold yellow]")
-    console.print("View cache metrics via Prometheus:  [cyan]http://localhost:9090[/cyan]")
-    sys.exit(1)
+    """Show Redis cache statistics."""
+    try:
+        import redis
+        from app.core.config import get_settings
+
+        client = redis.from_url(get_settings().REDIS_URL)
+        info = client.info("keyspace")
+        console.print(json.dumps(info, indent=2, default=str))
+    except Exception as e:
+        console.print(f"[red]Cache stats failed: {e}[/red]")
+        sys.exit(1)
 
 
 @cli.command()

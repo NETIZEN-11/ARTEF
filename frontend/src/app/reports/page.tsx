@@ -52,7 +52,7 @@ export default function ReportsPage() {
   const [selectedRun, setSelectedRun] = useState<RunSummary | null>(null);
   const [reportFormat, setReportFormat] = useState<"json" | "markdown" | "html">("markdown");
   const [generating, setGenerating] = useState(false);
-const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   const fetchReports = useCallback(async () => {
     try {
@@ -60,6 +60,7 @@ const [error, setError] = useState<string | null>(null);
       setReports(res.data);
     } catch (error) {
       console.error("Failed to fetch reports:", error);
+      setError(handleApiError(error));
     } finally {
       setLoading(false);
     }
@@ -71,6 +72,7 @@ const [error, setError] = useState<string | null>(null);
       setRuns(res.data);
     } catch (error) {
       console.error("Failed to fetch runs:", error);
+      setError(handleApiError(error));
     } finally {
       setRunsLoading(false);
     }
@@ -102,15 +104,23 @@ const [error, setError] = useState<string | null>(null);
   };
 
   const handleDownloadReport = (report: Report) => {
-    const blob = new Blob([JSON.stringify(report.content, null, 2)], {
-      type: report.format === "json" ? "application/json" : "text/markdown",
-    });
+    const content =
+      typeof report.content === "string"
+        ? report.content
+        : JSON.stringify(report.content, null, 2);
+    const contentType =
+      report.format === "json"
+        ? "application/json"
+        : report.format === "html"
+          ? "text/html"
+          : "text/markdown";
+    const blob = new Blob([content], { type: contentType });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
     a.download = `report-${report.run_id?.slice(0, 8) || "run"}-${report.id?.slice(0, 8) || "rep"}.${report.format}`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
   };
 
   if (!ready || !authenticated) {
@@ -132,6 +142,12 @@ const [error, setError] = useState<string | null>(null);
             <p className="text-muted-foreground">Generate and manage evaluation reports</p>
           </div>
         </div>
+
+        {error && (
+          <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 px-4 py-3 text-sm text-destructive">
+            {error}
+          </div>
+        )}
 
         <Card>
           <CardHeader>
@@ -359,15 +375,19 @@ const [error, setError] = useState<string | null>(null);
 
           <TabsContent value="trends">
             <Card>
-              <CardHeader><CardTitle>Evaluation Trends</CardTitle></CardHeader>
-              <CardContent className="space-y-4">
-                <p className="text-sm text-muted-foreground">
-                  Pass rate, regressions, cost and latency over time are charted from stored run
-                  results on the Analytics page.
-                </p>
-                <Button asChild variant="outline">
-                  <Link href="/analytics"><TrendingUp className="mr-2 h-4 w-4" />Open Analytics</Link>
-                </Button>
+              <CardHeader><CardTitle>Evaluation trends</CardTitle></CardHeader>
+              <CardContent>
+                <div className="flex flex-col items-start gap-4 rounded-lg border border-dashed border-border/80 bg-muted/20 p-5 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="space-y-1">
+                    <p className="font-medium">Explore run metrics in Analytics</p>
+                    <p className="max-w-2xl text-sm text-muted-foreground">
+                      Generated reports and run summaries do not include time-series data. Analytics shows the available historical trends.
+                    </p>
+                  </div>
+                  <Button variant="outline" asChild>
+                    <Link href="/analytics">Open analytics</Link>
+                  </Button>
+                </div>
               </CardContent>
             </Card>
           </TabsContent>

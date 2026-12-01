@@ -1,5 +1,10 @@
+import codecs
+import hashlib
+import json
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from tenacity import (
@@ -9,17 +14,23 @@ from tenacity import (
     wait_exponential,
     wait_random,
 )
+from tenacity.wait import WaitBaseT
 
-from app.core.circuit_breaker import CircuitBreakerConfig, circuit_breaker_registry
+from app.core.circuit_breaker import (
+    CircuitBreaker,
+    CircuitBreakerConfig,
+    circuit_breaker_registry,
+)
 from app.core.config import get_settings
 from app.core.exceptions import LLMProviderError
 from app.core.logging import get_logger
 
-settings = get_settings()
 logger = get_logger(__name__)
 
 
-def _jittered_exponential(multiplier: float = 1, min: float = 1, max: float = 10):
+def _jittered_exponential(
+    multiplier: float = 1, min: float = 1, max: float = 10
+) -> WaitBaseT:
     """Exponential backoff with full jitter to avoid retry stampedes."""
     import random
 
@@ -44,6 +55,18 @@ class LLMProvider(ABC):
     ) -> dict[str, Any]:
         pass
 
+    def stream(
+        self,
+        prompt: str,
+        temperature: float = 0.0,
+        max_tokens: int = 2048,
+    ) -> AsyncIterator[str]:
+        raise LLMProviderError(
+            f"Streaming is not supported by provider '{type(self).__name__}'",
+            provider=type(self).__name__,
+            status_code=501,
+        )
+
     async def close(self) -> None:
         return None
 
@@ -55,6 +78,10 @@ class TransientProviderError(Exception):
     budget is exhausted, so permanent failures (auth, validation) are never
     retried.
     """
+
+    def __init__(self, message: str, status_code: int | None = None):
+        self.status_code = status_code
+        super().__init__(message)
 
 
 def _require_api_key(provider: str, api_key: str) -> str:
@@ -94,7 +121,7 @@ def _raise_for_provider_error(
         "llm_provider_error", provider=provider, model=model, status=response.status_code, kind=kind
     )
     if kind == "transient":
-        raise TransientProviderError(message)
+        raise TransientProviderError(message, response.status_code)
     raise LLMProviderError(message, provider, model, status_code=502)
 
 
@@ -103,18 +130,29 @@ class _HTTPProviderBase(LLMProvider):
 
     provider_name = "unknown"
 
-    def __init__(self, model: str, api_key: str, base_url: str, timeout: float, headers: dict):
+    def __init__(
+        self,
+        model: str,
+        api_key: str,
+        base_url: str,
+        timeout: float,
+        headers: dict,
+        allow_missing_api_key: bool = False,
+    ):
         self.model = model
-        self.api_key = _require_api_key(self.provider_name, api_key)
+        if allow_missing_api_key and not (api_key or "").strip():
+            self.api_key = ""
+        else:
+            self.api_key = _require_api_key(self.provider_name, api_key)
         self.base_url = base_url.rstrip("/")
         self.client = httpx.AsyncClient(
             base_url=self.base_url,
             headers=headers,
             timeout=httpx.Timeout(timeout, connect=min(10.0, timeout)),
         )
-        self._circuit_breaker = None
+        self._circuit_breaker: CircuitBreaker | None = None
 
-    async def _get_circuit_breaker(self):
+    async def _get_circuit_breaker(self) -> CircuitBreaker:
         if self._circuit_breaker is None:
             self._circuit_breaker = await circuit_breaker_registry.get_or_create(
                 f"{self.provider_name}_{self.model}",
@@ -127,6 +165,35 @@ class _HTTPProviderBase(LLMProvider):
             )
         return self._circuit_breaker
 
+    async def _post(self, path: str, payload: dict) -> dict:
+        try:
+            return await self._post_with_retry(path, payload)
+        except httpx.TimeoutException as error:
+            logger.error("llm_provider_timeout", provider=self.provider_name, model=self.model)
+            raise LLMProviderError(
+                f"{self.provider_name} request timed out",
+                self.provider_name,
+                self.model,
+                504,
+            ) from error
+        except TransientProviderError as error:
+            raise LLMProviderError(
+                str(error),
+                self.provider_name,
+                self.model,
+                error.status_code or 502,
+            ) from error
+        except httpx.RequestError as error:
+            logger.error(
+                "llm_provider_request_error", provider=self.provider_name, error=str(error)
+            )
+            raise LLMProviderError(
+                f"{self.provider_name} request failed",
+                self.provider_name,
+                self.model,
+                502,
+            ) from error
+
     @retry(
         stop=stop_after_attempt(3),
         wait=_jittered_exponential(multiplier=1, min=1, max=10),
@@ -135,25 +202,13 @@ class _HTTPProviderBase(LLMProvider):
         ),
         reraise=True,
     )
-    async def _post(self, path: str, payload: dict) -> dict:
-        try:
-            response = await self.client.post(path, json=payload)
-        except httpx.TimeoutException as e:
-            logger.error("llm_provider_timeout", provider=self.provider_name, model=self.model)
-            raise LLMProviderError(
-                f"{self.provider_name} request timed out", self.provider_name, self.model, 504
-            ) from e
-        except httpx.RequestError as e:
-            logger.error("llm_provider_request_error", provider=self.provider_name, error=str(e))
-            raise LLMProviderError(
-                f"{self.provider_name} request failed: {e}", self.provider_name, self.model, 502
-            ) from e
-
+    async def _post_with_retry(self, path: str, payload: dict) -> dict:
+        response = await self.client.post(path, json=payload)
         if response.status_code >= 400:
             _raise_for_provider_error(response, self.provider_name, self.model)
 
         try:
-            return response.json()
+            data = response.json()
         except ValueError as e:
             raise LLMProviderError(
                 f"{self.provider_name} returned a malformed JSON response",
@@ -161,8 +216,16 @@ class _HTTPProviderBase(LLMProvider):
                 self.model,
                 502,
             ) from e
+        if not isinstance(data, dict):
+            raise LLMProviderError(
+                f"{self.provider_name} returned a malformed JSON response",
+                self.provider_name,
+                self.model,
+                502,
+            )
+        return data
 
-    async def close(self):
+    async def close(self) -> None:
         await self.client.aclose()
 
 
@@ -187,7 +250,7 @@ class OpenAIProvider(_HTTPProviderBase):
     ) -> dict[str, Any]:
         breaker = await self._get_circuit_breaker()
 
-        async def _do_complete():
+        async def _do_complete() -> dict[str, Any]:
             payload: dict[str, Any] = {
                 "model": self.model,
                 "messages": [{"role": "user", "content": prompt}],
@@ -213,18 +276,137 @@ class OpenAIProvider(_HTTPProviderBase):
             return {
                 "text": text,
                 "tokens_used": usage.get("total_tokens", 0),
+                "input_tokens": usage.get("prompt_tokens", 0),
+                "output_tokens": usage.get("completion_tokens", 0),
                 "estimated_cost": self._estimate_cost(usage),
                 "raw_model": data.get("model", self.model),
             }
 
         return await breaker.call(_do_complete)
 
-    def _estimate_cost(self, usage: dict[str, int]) -> float:
+    async def stream(
+        self,
+        prompt: str,
+        temperature: float = 0.0,
+        max_tokens: int = 2048,
+    ) -> AsyncIterator[str]:
+        payload = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+        try:
+            async with self.client.stream("POST", "/chat/completions", json=payload) as response:
+                if response.status_code >= 400:
+                    await response.aread()
+                    _raise_for_provider_error(response, self.provider_name, self.model)
+                raw_chunks = response.aiter_raw()
+                pending = ""
+                decoder = codecs.getincrementaldecoder("utf-8")()
+                finished = False
+                async for raw_chunk in raw_chunks:
+                    pending += decoder.decode(raw_chunk)
+                    lines = pending.split("\n")
+                    pending = lines.pop()
+                    for line in lines:
+                        if finished or not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            finished = True
+                            continue
+                        try:
+                            chunk = json.loads(data)
+                            content = chunk["choices"][0]["delta"].get("content")
+                        except (ValueError, KeyError, IndexError, TypeError) as exc:
+                            raise LLMProviderError(
+                                "openai returned a malformed streaming chunk",
+                                self.provider_name,
+                                self.model,
+                                502,
+                            ) from exc
+                        if isinstance(content, str) and content:
+                            yield content
+                pending += decoder.decode(b"", final=True)
+                if not finished and pending.startswith("data:"):
+                    data = pending[5:].strip()
+                    if data and data != "[DONE]":
+                        try:
+                            chunk = json.loads(data)
+                            content = chunk["choices"][0]["delta"].get("content")
+                        except (ValueError, KeyError, IndexError, TypeError) as exc:
+                            raise LLMProviderError(
+                                "openai returned a malformed streaming chunk",
+                                self.provider_name,
+                                self.model,
+                                502,
+                            ) from exc
+                        if isinstance(content, str) and content:
+                            yield content
+        except httpx.TimeoutException as exc:
+            raise LLMProviderError(
+                "openai streaming request timed out", self.provider_name, self.model, 504
+            ) from exc
+        except httpx.RequestError as exc:
+            raise LLMProviderError(
+                "openai streaming request failed", self.provider_name, self.model, 502
+            ) from exc
+
+    def _estimate_cost(self, usage: dict[str, int]) -> float | None:
         input_tokens = usage.get("prompt_tokens", 0) or 0
         output_tokens = usage.get("completion_tokens", 0) or 0
         input_cost = input_tokens * 0.000005
         output_cost = output_tokens * 0.000015
         return input_cost + output_cost
+
+
+class OpenAICompatibleProvider(OpenAIProvider):
+    """OpenAI chat-completions-compatible provider configured by the operator."""
+
+    provider_name = "openai_compatible"
+
+    def __init__(self, model: str, api_key: str = "", base_url: str = "", timeout: float = 60.0):
+        if not base_url.strip():
+            raise LLMProviderError(
+                "A base URL is required for the openai_compatible provider",
+                self.provider_name,
+                model,
+                500,
+            )
+        _HTTPProviderBase.__init__(
+            self,
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            timeout=timeout,
+            headers={"Authorization": f"Bearer {api_key.strip()}"} if api_key.strip() else {},
+            allow_missing_api_key=True,
+        )
+
+    def _estimate_cost(self, usage: dict[str, int]) -> float | None:
+        return None
+
+
+class OllamaProvider(OpenAICompatibleProvider):
+    """Ollama's OpenAI-compatible API; no API key is required by default."""
+
+    provider_name = "ollama"
+
+    def __init__(
+        self,
+        model: str,
+        api_key: str = "",
+        base_url: str = "",
+        timeout: float = 60.0,
+    ):
+        super().__init__(
+            model=model,
+            api_key=api_key,
+            base_url=base_url or "http://localhost:11434/v1",
+            timeout=timeout,
+        )
 
 
 class AnthropicProvider(_HTTPProviderBase):
@@ -251,7 +433,7 @@ class AnthropicProvider(_HTTPProviderBase):
     ) -> dict[str, Any]:
         breaker = await self._get_circuit_breaker()
 
-        async def _do_complete():
+        async def _do_complete() -> dict[str, Any]:
             payload: dict[str, Any] = {
                 "model": self.model,
                 "max_tokens": max_tokens,
@@ -279,11 +461,63 @@ class AnthropicProvider(_HTTPProviderBase):
             return {
                 "text": text,
                 "tokens_used": usage.get("input_tokens", 0) + usage.get("output_tokens", 0),
+                "input_tokens": usage.get("input_tokens", 0),
+                "output_tokens": usage.get("output_tokens", 0),
                 "estimated_cost": self._estimate_cost(usage),
                 "raw_model": data.get("model", self.model),
             }
 
         return await breaker.call(_do_complete)
+
+    async def stream(
+        self,
+        prompt: str,
+        temperature: float = 0.0,
+        max_tokens: int = 2048,
+    ) -> AsyncIterator[str]:
+        payload = {
+            "model": self.model,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": True,
+        }
+        try:
+            async with self.client.stream("POST", "/messages", json=payload) as response:
+                if response.status_code >= 400:
+                    await response.aread()
+                    _raise_for_provider_error(response, self.provider_name, self.model)
+                async for line in response.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    try:
+                        chunk = json.loads(line[5:].strip())
+                    except ValueError as exc:
+                        raise LLMProviderError(
+                            "anthropic returned a malformed streaming chunk",
+                            self.provider_name,
+                            self.model,
+                            502,
+                        ) from exc
+                    if chunk.get("type") == "content_block_delta":
+                        text = (chunk.get("delta") or {}).get("text")
+                        if isinstance(text, str) and text:
+                            yield text
+                    elif chunk.get("type") == "error":
+                        raise LLMProviderError(
+                            "anthropic streaming request failed",
+                            self.provider_name,
+                            self.model,
+                            502,
+                        )
+        except httpx.TimeoutException as exc:
+            raise LLMProviderError(
+                "anthropic streaming request timed out", self.provider_name, self.model, 504
+            ) from exc
+        except httpx.RequestError as exc:
+            raise LLMProviderError(
+                "anthropic streaming request failed", self.provider_name, self.model, 502
+            ) from exc
 
     def _estimate_cost(self, usage: dict[str, int]) -> float:
         input_tokens = usage.get("input_tokens", 0) or 0
@@ -291,6 +525,68 @@ class AnthropicProvider(_HTTPProviderBase):
         input_cost = input_tokens * 0.000003
         output_cost = output_tokens * 0.000015
         return input_cost + output_cost
+
+
+class GoogleGeminiProvider(_HTTPProviderBase):
+    provider_name = "google"
+
+    def __init__(self, model: str, api_key: str, base_url: str = "", timeout: float = 60.0):
+        super().__init__(
+            model=model,
+            api_key=api_key,
+            base_url=base_url or "https://generativelanguage.googleapis.com/v1beta",
+            timeout=timeout,
+            headers={"x-goog-api-key": api_key.strip() if api_key else ""},
+        )
+
+    async def complete(
+        self,
+        prompt: str,
+        temperature: float = 0.0,
+        max_tokens: int = 2048,
+        response_format: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        breaker = await self._get_circuit_breaker()
+
+        async def _do_complete() -> dict[str, Any]:
+            generation_config: dict[str, Any] = {
+                "temperature": temperature,
+                "maxOutputTokens": max_tokens,
+            }
+            if response_format and response_format.get("type") == "json_object":
+                generation_config["responseMimeType"] = "application/json"
+
+            model_path = quote(self.model.removeprefix("models/"), safe="-._")
+            data = await self._post(
+                f"/models/{model_path}:generateContent",
+                {
+                    "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                    "generationConfig": generation_config,
+                },
+            )
+
+            try:
+                parts = data["candidates"][0]["content"]["parts"]
+                text = "".join(part["text"] for part in parts if isinstance(part.get("text"), str))
+            except (KeyError, IndexError, TypeError) as error:
+                raise LLMProviderError(
+                    "google response did not contain a text completion",
+                    self.provider_name,
+                    self.model,
+                    502,
+                ) from error
+
+            usage = data.get("usageMetadata") or {}
+            return {
+                "text": text,
+                "tokens_used": usage.get("totalTokenCount", 0),
+                "input_tokens": usage.get("promptTokenCount", 0),
+                "output_tokens": usage.get("candidatesTokenCount", 0),
+                "estimated_cost": None,
+                "raw_model": data.get("modelVersion", self.model),
+            }
+
+        return await breaker.call(_do_complete)
 
 
 class MockLLMProvider(LLMProvider):
@@ -323,14 +619,75 @@ class MockLLMProvider(LLMProvider):
             "raw_model": "mock",
         }
 
+    async def stream(
+        self,
+        prompt: str,
+        temperature: float = 0.0,
+        max_tokens: int = 2048,
+    ) -> AsyncIterator[str]:
+        result = await self.complete(prompt, temperature, max_tokens)
+        text = result.get("text", "")
+        for offset in range(0, len(text), 12):
+            yield text[offset : offset + 12]
+
 
 class LLMProviderFactory:
     # Providers hold an ``httpx.AsyncClient`` each. Creating one per judge
     # instance (and therefore per run) leaked a connection pool every time.
     # The instances are cached per (provider, model, base_url) and closed
     # once, during application shutdown.
-    _instances: dict[tuple[str, str, str], "LLMProvider"] = {}
+    _instances: dict[tuple[str, str, str, float, str], "LLMProvider"] = {}
     _mock_instance: "MockLLMProvider | None" = None
+
+    @staticmethod
+    def resolve_configuration(provider: str) -> tuple[str, str]:
+        """Resolve credentials only from server-side role environment settings."""
+        normalized_provider = (provider or "").lower()
+        if normalized_provider in ("mock", "local"):
+            raise LLMProviderError(
+                "Model comparisons require a configured external or local inference provider",
+                normalized_provider,
+                status_code=400,
+            )
+
+        settings = get_settings()
+        for role in ("PRIMARY_JUDGE", "SECONDARY_JUDGE", "GENERATOR", "PLANNER"):
+            if getattr(settings, f"{role}_PROVIDER").lower() != normalized_provider:
+                continue
+            api_key = getattr(settings, f"{role}_API_KEY")
+            base_url = getattr(settings, f"{role}_BASE_URL")
+            if normalized_provider == "openai_compatible" and not base_url.strip():
+                raise LLMProviderError(
+                    "The matching provider role must configure a base URL",
+                    normalized_provider,
+                    status_code=400,
+                )
+            if normalized_provider not in ("openai_compatible", "ollama"):
+                _require_api_key(normalized_provider, api_key)
+            return api_key, base_url
+
+        if normalized_provider == "ollama":
+            return "", ""
+        raise LLMProviderError(
+            f"No server-side credentials are configured for provider '{normalized_provider}'",
+            normalized_provider,
+            status_code=400,
+        )
+
+    @staticmethod
+    def create_configured_provider(
+        provider: str,
+        model: str,
+        timeout: float = 60.0,
+    ) -> LLMProvider:
+        api_key, base_url = LLMProviderFactory.resolve_configuration(provider)
+        return LLMProviderFactory.create_provider(
+            provider,
+            model,
+            api_key,
+            base_url,
+            timeout=timeout,
+        )
 
     @staticmethod
     def create_provider(
@@ -341,28 +698,36 @@ class LLMProviderFactory:
         timeout: float = 60.0,
     ) -> LLMProvider:
         provider = (provider or "").lower()
-        if provider == "mock" or (settings.EVAL_MODE == "local" and provider not in ("openai", "anthropic")):
+        if provider in ("mock", "local"):
             if LLMProviderFactory._mock_instance is None:
                 LLMProviderFactory._mock_instance = MockLLMProvider()
             return LLMProviderFactory._mock_instance
-        if provider not in ("openai", "anthropic"):
+        if provider not in ("openai", "anthropic", "google", "openai_compatible", "ollama"):
             logger.error("unknown_llm_provider", provider=provider, model=model)
             raise LLMProviderError(
-                f"Unknown LLM provider '{provider}'. Supported providers: openai, anthropic, mock.",
+                f"Unknown LLM provider '{provider}'. Supported providers: openai, anthropic, google, "
+                "openai_compatible, ollama, mock, local.",
                 provider=provider,
                 model=model,
                 status_code=500,
             )
 
-        key = (provider, model, base_url)
+        credential_fingerprint = hashlib.sha256((api_key or "").encode()).hexdigest()
+        key = (provider, model, base_url, timeout, credential_fingerprint)
         cached = LLMProviderFactory._instances.get(key)
         if cached is not None:
             return cached
 
         if provider == "openai":
             instance: LLMProvider = OpenAIProvider(model, api_key, base_url, timeout=timeout)
-        else:
+        elif provider == "anthropic":
             instance = AnthropicProvider(model, api_key, base_url, timeout=timeout)
+        elif provider == "google":
+            instance = GoogleGeminiProvider(model, api_key, base_url, timeout=timeout)
+        elif provider == "openai_compatible":
+            instance = OpenAICompatibleProvider(model, api_key, base_url, timeout=timeout)
+        else:
+            instance = OllamaProvider(model, api_key, base_url, timeout=timeout)
         LLMProviderFactory._instances[key] = instance
         return instance
 
@@ -380,9 +745,12 @@ class LLMProviderFactory:
 
 __all__ = [
     "AnthropicProvider",
+    "GoogleGeminiProvider",
     "LLMProvider",
     "LLMProviderError",
     "LLMProviderFactory",
     "MockLLMProvider",
+    "OllamaProvider",
     "OpenAIProvider",
+    "OpenAICompatibleProvider",
 ]

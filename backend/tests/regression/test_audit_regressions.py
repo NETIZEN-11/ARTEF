@@ -27,7 +27,7 @@ from app.repositories.dataset import DatasetRepository  # noqa: E402
 from app.repositories.matrix import EvaluationMatrixRepository  # noqa: E402
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="module", autouse=True)
 async def _db_ready():
     await init_db()
     yield

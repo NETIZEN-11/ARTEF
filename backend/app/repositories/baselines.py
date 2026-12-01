@@ -1,6 +1,7 @@
+from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.enums import ReviewStatus, SeverityLevel
@@ -187,3 +188,11 @@ class AuditLogRepository(BaseRepository[AuditLog]):
 
     async def list_by_action(self, action: str, skip: int = 0, limit: int = 100) -> list[AuditLog]:
         return await self.list(skip=skip, limit=limit, filters={"action": action})
+
+    async def delete_old_logs(self, cutoff: datetime) -> int:
+        """Delete audit logs older than the configured retention cutoff."""
+        result = await self.session.execute(
+            delete(AuditLog).where(AuditLog.created_at < cutoff)
+        )
+        await self.session.flush()
+        return result.rowcount or 0

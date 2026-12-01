@@ -274,7 +274,7 @@ class EvaluationPipeline:
             suite_id=config.suite_id,
             test_case_ids=test_case_ids,
             configurations=[
-                self._build_matrix_config(mc, pc, pv)
+                self._build_matrix_config(mc, pc, pv, config.target_agent_id)
                 for mc in config.models
                 for pv in config.prompt_versions
                 for pc in config.provider_configs
@@ -291,7 +291,13 @@ class EvaluationPipeline:
         step.metadata = {"matrix_id": str(matrix.id), "total_cells": matrix.total_cells}
         logger.info("matrix_built", pipeline_id=str(self.pipeline_run.id), matrix_id=str(matrix.id), cells=matrix.total_cells)
 
-    def _build_matrix_config(self, model_config: dict, provider_config: dict, prompt_version_id: UUID):
+    def _build_matrix_config(
+        self,
+        model_config: dict,
+        provider_config: dict,
+        prompt_version_id: UUID,
+        target_agent_id: UUID,
+    ):
         from app.domain.matrix import MatrixConfiguration
 
         # ``model_id`` is required by the configuration model. A missing value
@@ -306,6 +312,7 @@ class EvaluationPipeline:
         return MatrixConfiguration(
             model_id=model_id,
             model_provider=model_config.get("provider", "openai"),
+            target_agent_id=target_agent_id,
             model_parameters=model_config.get("parameters", {}),
             prompt_version_id=prompt_version_id,
             provider_config=provider_config,

@@ -38,7 +38,10 @@ class RedisRateLimiter:
         await self._ensure_client()
 
         if not self.redis_client:
-            return True, 0, window
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Rate limiting service unavailable",
+            )
 
         try:
             pipe = self.redis_client.pipeline()
@@ -65,7 +68,10 @@ class RedisRateLimiter:
 
         except Exception as e:
             logger.error("rate_limit_check_failed", error=str(e))
-            return True, 0, window
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Rate limiting service unavailable",
+            ) from e
 
     async def get_remaining(self, key: str, limit: int = None, window: int = None) -> int:
         limit = limit or settings.RATE_LIMIT_REQUESTS
@@ -74,7 +80,10 @@ class RedisRateLimiter:
         await self._ensure_client()
 
         if not self.redis_client:
-            return limit
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Rate limiting service unavailable",
+            )
 
         try:
             now = time.time()
@@ -85,7 +94,10 @@ class RedisRateLimiter:
 
             return max(0, limit - current)
         except Exception:
-            return limit
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Rate limiting service unavailable",
+            )
 
 
 class RateLimiter:

@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, EmailStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,13 +34,13 @@ class LoginRequest(BaseModel):
 
 class TokenResponse(BaseModel):
     access_token: str
-    refresh_token: str
+    refresh_token: str | None = None
     token_type: str = "bearer"
     expires_in: int
 
 
 class RefreshRequest(BaseModel):
-    refresh_token: str
+    refresh_token: str | None = None
 
 
 class RegisterRequest(BaseModel):
@@ -50,10 +50,35 @@ class RegisterRequest(BaseModel):
     full_name: str | None = None
 
 
+REFRESH_COOKIE_NAME = "artef_refresh_token"
+
+
+def _set_refresh_cookie(response: Response, token: str, *, clear: bool = False) -> None:
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    cookie_options = {
+        "key": REFRESH_COOKIE_NAME,
+        "path": f"{settings.API_V1_PREFIX}/auth",
+        "httponly": True,
+        "secure": settings.is_production,
+        "samesite": "none" if settings.is_production else "lax",
+    }
+    if clear:
+        response.delete_cookie(**cookie_options)
+    else:
+        response.set_cookie(
+            **cookie_options,
+            value=token,
+            max_age=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60,
+        )
+
+
 @router.post("/login", response_model=TokenResponse)
 async def login(
     request: LoginRequest,
     http_request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     user_repo: UserRepository = Depends(get_user_repo),
 ):
@@ -102,9 +127,11 @@ async def login(
     await db.commit()
 
     logger.info("login_success", user_id=str(user.id))
+    use_cookie = http_request.headers.get("x-refresh-token-cookie") == "true"
+    _set_refresh_cookie(response, refresh_token)
     return TokenResponse(
         access_token=access_token,
-        refresh_token=refresh_token,
+        refresh_token=None if use_cookie else refresh_token,
         expires_in=30 * 60,
     )
 
@@ -112,13 +139,22 @@ async def login(
 @router.post("/refresh", response_model=TokenResponse)
 async def refresh_token(
     request: RefreshRequest,
+    http_request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     user_repo: UserRepository = Depends(get_user_repo),
 ):
     try:
-        token_data = decode_refresh_token(request.refresh_token)
-    except Exception:
-        raise AuthenticationError("Invalid refresh token")
+        raw_refresh_token = request.refresh_token or http_request.cookies.get(REFRESH_COOKIE_NAME)
+        if not raw_refresh_token:
+            raise AuthenticationError("Refresh token required")
+        token_data = decode_refresh_token(raw_refresh_token)
+    except AuthenticationError:
+        raise
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            raise AuthenticationError("Invalid refresh token") from exc
+        raise
 
     user = await user_repo.get(UUID(token_data.sub))
     if not user:
@@ -149,16 +185,29 @@ async def refresh_token(
     )
 
     logger.info("token_refreshed", user_id=token_data.sub)
+    use_cookie = (
+        http_request.headers.get("x-refresh-token-cookie") == "true"
+        or http_request.cookies.get(REFRESH_COOKIE_NAME) is not None
+    )
+    _set_refresh_cookie(response, new_refresh_token)
     return TokenResponse(
         access_token=access_token,
-        refresh_token=new_refresh_token,
+        refresh_token=None if use_cookie else new_refresh_token,
         expires_in=30 * 60,
     )
+
+
+@router.post("/logout")
+async def logout(response: Response):
+    _set_refresh_cookie(response, "", clear=True)
+    return {"status": "logged_out"}
 
 
 @router.post("/register", response_model=TokenResponse)
 async def register(
     request: RegisterRequest,
+    http_request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     user_repo: UserRepository = Depends(get_user_repo),
 ):
@@ -237,9 +286,11 @@ async def register(
         }
     )
 
+    use_cookie = http_request.headers.get("x-refresh-token-cookie") == "true"
+    _set_refresh_cookie(response, refresh_token)
     return TokenResponse(
         access_token=access_token,
-        refresh_token=refresh_token,
+        refresh_token=None if use_cookie else refresh_token,
         expires_in=30 * 60,
     )
 

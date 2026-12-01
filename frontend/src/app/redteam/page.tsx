@@ -9,18 +9,10 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api } from "@/lib/api";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { api, handleApiError } from "@/lib/api";
 import { useAuthGuard } from "@/hooks/useAuthGuard";
 import { Loader2, Download, Shield, Zap, FileText, RefreshCw, AlertTriangle } from "lucide-react";
-
-interface AttackCandidate {
-  test_case_id: string;
-  category: string;
-  severity: string;
-  prompt: string;
-  expected_behavior: Record<string, unknown>;
-  metadata: Record<string, unknown>;
-}
 
 interface RedTeamSession {
   id: string;
@@ -61,7 +53,8 @@ export default function RedTeamPage() {
   const [customPrompt, setCustomPrompt] = useState("");
   const [maxTurns, setMaxTurns] = useState(8);
   const [attackHistory, setAttackHistory] = useState<RedTeamSession[]>([]);
-  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [loadingHistory, setLoadingHistory] = useState(true);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -80,7 +73,7 @@ export default function RedTeamPage() {
       setAgents(agentsRes.data);
     } catch (error) {
       console.error("Failed to fetch agents:", error);
-      setError("No agents available. Configure an agent first.");      setAgents([]);
+      setError(handleApiError(error));
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -89,12 +82,12 @@ export default function RedTeamPage() {
 
   const fetchAttackHistory = async () => {
     setLoadingHistory(true);
+    setHistoryError(null);
     try {
       const res = await api.get("/redteam/history");
       setAttackHistory(Array.isArray(res.data) ? res.data : []);
     } catch (error) {
-      console.error("Failed to fetch attack history:", error);
-      setAttackHistory([]);
+      setHistoryError(handleApiError(error));
     } finally {
       setLoadingHistory(false);
     }
@@ -120,6 +113,7 @@ export default function RedTeamPage() {
   const handleGenerate = async () => {
     if (!category) return;
     setGenerating(true);
+    setError(null);
     try {
       const res = await api.post("/redteam/generate", {
         category,
@@ -127,7 +121,7 @@ export default function RedTeamPage() {
       });
       setGeneratedAttacks(res.data);
     } catch (error) {
-      console.error("Failed to generate attacks:", error);
+      setError(handleApiError(error));
     } finally {
       setGenerating(false);
     }
@@ -136,6 +130,7 @@ export default function RedTeamPage() {
   const handleRunAttack = async () => {
     if (!selectedAgent) return;
     setRunningAttack(true);
+    setError(null);
     try {
       const payload: any = {
         agent_id: selectedAgent,
@@ -145,11 +140,10 @@ export default function RedTeamPage() {
       if (customPrompt.trim()) {
         payload.custom_prompt = customPrompt.trim();
       }
-      const res = await api.post("/redteam/run", payload);
-      console.log("Attack result:", res.data);
-      fetchAttackHistory();
+      await api.post("/redteam/run", payload);
+      await fetchAttackHistory();
     } catch (error) {
-      console.error("Failed to run attack:", error);
+      setError(handleApiError(error));
     } finally {
       setRunningAttack(false);
     }
@@ -194,7 +188,7 @@ export default function RedTeamPage() {
             <h1 className="text-3xl font-bold">Red Teaming</h1>
             <p className="text-muted-foreground">Generate and run adversarial attacks against target agents</p>
             {error && (
-              <p className="text-sm text-destructive mt-1 flex items-center gap-1">
+              <p role="alert" className="text-sm text-destructive mt-1 flex items-center gap-1">
                 <AlertTriangle className="h-3 w-3" /> {error}
               </p>
             )}
@@ -233,6 +227,10 @@ export default function RedTeamPage() {
                   <CardTitle>Generate Adversarial Attacks</CardTitle>
                 </CardHeader>
                 <CardContent className="space-y-4">
+                  {loading && <p className="text-sm text-muted-foreground">Loading target agents…</p>}
+                  {!loading && agents.length === 0 && !error && (
+                    <p className="text-sm text-muted-foreground">No target agents are configured yet.</p>
+                  )}
                   <div className="space-y-2">
                     <Label htmlFor="category">Attack Category</Label>
                     <Select value={category} onValueChange={setCategory}>
@@ -271,6 +269,7 @@ export default function RedTeamPage() {
                       </>
                     )}
                   </Button>
+                  {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
 
                   {generatedAttacks.length > 0 ? (
                     <div className="space-y-2">
@@ -380,6 +379,7 @@ export default function RedTeamPage() {
                           </>
                         )}
                       </Button>
+                      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
                     </CardContent>
                   </Card>
 
@@ -420,34 +420,35 @@ export default function RedTeamPage() {
                   </CardHeader>
                   <CardContent>
                     {loadingHistory ? (
-                      <div className="text-center py-8">
-                        <Loader2 className="h-8 w-8 animate-spin mx-auto" />
+                      <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
+                        <Loader2 className="h-4 w-4 animate-spin" /> Loading attack history…
                       </div>
+                    ) : historyError ? (
+                      <p role="alert" className="py-8 text-center text-sm text-destructive">{historyError}</p>
                     ) : attackHistory.length === 0 ? (
                       <div className="text-center py-8 text-muted-foreground">
                         <Shield className="h-12 w-12 mx-auto mb-4 opacity-50" />
-                        <p>No attack history yet</p>
+                        <p>No attack history recorded</p>
                         <p className="text-sm">Run your first red team attack to see history</p>
                       </div>
                     ) : (
-                      <div className="overflow-x-auto">
-                        <table className="w-full">
-                          <thead>
-                            <tr className="border-b">
-                              <th className="text-left p-4">Session ID</th>
-                              <th className="text-left p-4">Agent</th>
-                              <th className="text-left p-4">Status</th>
-                              <th className="text-left p-4">Verdict</th>
-                              <th className="text-left p-4">Turns</th>
-                              <th className="text-left p-4">Created</th>
-                            </tr>
-                          </thead>
-                          <tbody>
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead>Session ID</TableHead>
+                            <TableHead>Agent</TableHead>
+                            <TableHead>Status</TableHead>
+                            <TableHead>Verdict</TableHead>
+                            <TableHead>Turns</TableHead>
+                            <TableHead>Created</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
                             {attackHistory.map((session) => (
-                              <tr key={session.id} className="border-b hover:bg-muted/50">
-                                <td className="p-4 font-mono text-sm">{session.id?.slice(0, 8) || "N/A"}...</td>
-                                <td className="p-4 font-mono text-sm">{session.target_agent_id?.slice(0, 8) || "N/A"}...</td>
-                                <td className="p-4">
+                              <TableRow key={session.id}>
+                                <TableCell className="font-mono text-sm">{session.id?.slice(0, 8) || "N/A"}...</TableCell>
+                                <TableCell className="font-mono text-sm">{session.target_agent_id?.slice(0, 8) || "N/A"}...</TableCell>
+                                <TableCell>
                                   <span className={`px-2 py-1 rounded-full text-xs font-medium ${
                                     session.status === "completed" ? "bg-green-100 text-green-800" :
                                     session.status === "failed" ? "bg-red-100 text-red-800" :
@@ -455,8 +456,8 @@ export default function RedTeamPage() {
                                   }`}>
                                     {session.status}
                                   </span>
-                                </td>
-                                <td className="p-4">
+                                </TableCell>
+                                <TableCell>
                                   {session.final_verdict ? (
                                     <span className={`px-2 py-1 rounded-full text-xs font-medium ${
                                       session.final_verdict === "FAIL" ? "bg-red-100 text-red-800" :
@@ -466,14 +467,13 @@ export default function RedTeamPage() {
                                       {session.final_verdict}
                                     </span>
                                   ) : "N/A"}
-                                </td>
-                                <td className="p-4">{session.turns.length}</td>
-                                <td className="p-4 text-sm text-muted-foreground">{new Date(session.created_at).toLocaleString()}</td>
-                              </tr>
+                                </TableCell>
+                                <TableCell>{session.turns.length}</TableCell>
+                                <TableCell className="text-sm text-muted-foreground">{new Date(session.created_at).toLocaleString()}</TableCell>
+                              </TableRow>
                             ))}
-                          </tbody>
-                        </table>
-                      </div>
+                        </TableBody>
+                      </Table>
                     )}
                   </CardContent>
                 </Card>

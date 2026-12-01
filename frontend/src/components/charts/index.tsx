@@ -30,7 +30,9 @@ import {
 export const TOOLTIP_STYLE = {
   backgroundColor: "hsl(var(--card))",
   border: "1px solid hsl(var(--border))",
-  borderRadius: "8px",
+  borderRadius: "var(--radius)",
+  color: "hsl(var(--foreground))",
+  boxShadow: "0 8px 24px rgb(15 23 42 / 0.12)",
 };
 
 export interface TrendPoint {
@@ -189,7 +191,7 @@ export function LatencyChart({ data }: { data: TrendPoint[] }) {
         <Line
           type="monotone"
           dataKey="value"
-          stroke="hsl(var(--accent-foreground))"
+          stroke="hsl(var(--info))"
           strokeWidth={2}
           dot={{ r: 4 }}
         />

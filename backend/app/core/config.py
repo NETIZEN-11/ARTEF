@@ -104,6 +104,7 @@ class Settings(BaseSettings):
     OIDC_CLIENT_ID: str = ""
     OIDC_CLIENT_SECRET: str = ""
     OIDC_SCOPES: str = "openid,profile,email"
+    MCP_UPSTREAM_AUTH_TOKEN: str = ""
 
     CORS_ORIGINS: str | list[str] = ""
     CORS_ALLOW_CREDENTIALS: bool = True
@@ -166,7 +167,7 @@ class Settings(BaseSettings):
     FEATURE_REDTEAM_AGENT: bool = True
     FEATURE_SECONDARY_JUDGE: bool = True
     FEATURE_RAG_RETRIEVAL: bool = True
-    FEATURE_STREAMING_RESPONSES: bool = False
+    FEATURE_STREAMING_RESPONSES: bool = True
     FEATURE_EXPERIMENTAL_UI: bool = False
 
     TRANSCRIPT_RETENTION_DAYS: int = 365

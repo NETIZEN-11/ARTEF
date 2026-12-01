@@ -1,4 +1,6 @@
 from contextlib import asynccontextmanager
+import asyncio
+from pathlib import Path
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -103,6 +105,19 @@ async def get_session_context():
 
 
 async def init_db():
+    if settings.is_production:
+        from alembic import command
+        from alembic.config import Config
+
+        backend_dir = Path(__file__).resolve().parents[2]
+        alembic_ini = backend_dir / "alembic.ini"
+        if not alembic_ini.exists():
+            raise RuntimeError(f"Alembic configuration not found: {alembic_ini}")
+        alembic_config = Config(str(alembic_ini))
+        alembic_config.set_main_option("script_location", str(backend_dir / "alembic"))
+        await asyncio.to_thread(command.upgrade, alembic_config, "head")
+        return
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
