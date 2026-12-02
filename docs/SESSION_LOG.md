@@ -54,3 +54,7 @@ Live log of work on this repository (times in IST). Read CURRENT STATE and NEXT 
   page reload, which logs the user out). upstream/main (98bfea1) has neither problem. Vercel
   frontend is the new version, so frontend and backend are mismatched. Blocked on: reading the
   stored result errors (needs login) and access to the Render service to redeploy.
+- 2026-12-02 11:25 IST: Presentation fallback: started the local stack (start_dev.ps1: API :8000,
+  agents :9005/:9006, web :3002). Integration UI-flow tests 4/4 pass against live agents. Old
+  Jailbreak "Live check baseline" (2026-10-17) deactivated so the demo starts with no baseline
+  (backup: backend/artef_dev.backup-20261202-before-demo.db). Use http://localhost:3002 for the demo.
