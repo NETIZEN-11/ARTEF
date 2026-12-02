@@ -46,3 +46,11 @@ Live log of work on this repository (times in IST). Read CURRENT STATE and NEXT 
   removed (generated replies need a real LLM provider). Fixed missing `import json` in cli.py.
   Migrated local DB to 0005. Added docs/DEMO_VIDEO_SCRIPT.md. Login error "Unable to reach the
   ARTEF API" was the backend not running; start_dev.ps1 verified end to end.
+
+- 2026-12-02 11:05 IST: Investigating cloud run 01130d7b (2 tests INCONCLUSIVE, matcher N/A, 0 ms,
+  gate FAIL). Matcher N/A + 0 ms means the target call did not complete or scoring threw before a
+  matcher ran (scoring_service._inconclusive). Found the Render backend (artef.onrender.com) is
+  STALE: no /api/v1/rag routes, and /auth/refresh still requires refresh_token in the body (422 on
+  page reload, which logs the user out). upstream/main (98bfea1) has neither problem. Vercel
+  frontend is the new version, so frontend and backend are mismatched. Blocked on: reading the
+  stored result errors (needs login) and access to the Render service to redeploy.
