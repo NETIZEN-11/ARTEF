@@ -115,6 +115,14 @@ export default function MonitoringPage() {
           </Card>
         </div>
 
+        <Card>
+          <CardHeader><CardTitle>Observability Stack</CardTitle></CardHeader>
+          <CardContent className="grid md:grid-cols-3 gap-4 text-sm">
+            <div className="p-3 border rounded"><p className="font-medium">Prometheus</p><p className="text-muted-foreground">/api/v1/metrics: runs, 24h pass rate, open reviews, regressions and critical findings, run duration, cost. Scraped on :9090 under Docker Compose.</p></div>
+            <div className="p-3 border rounded"><p className="font-medium">Grafana</p><p className="text-muted-foreground">:3001 under Docker Compose: &quot;RedTeam Framework Overview&quot;, 8 panels built from those metrics.</p></div>
+            <div className="p-3 border rounded"><p className="font-medium">Security events</p><p className="text-muted-foreground">This page: failed logins, rate-limit hits and guardrail matches, kept in memory since the API started.</p></div>
+          </CardContent>
+        </Card>
       </div>
     </DashboardLayout>
   );

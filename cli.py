@@ -6,6 +6,7 @@ This CLI provides commands for running evaluations, viewing results, managing
 baselines, and executing red team attacks.
 """
 
+import json
 import sys
 import os
 import asyncio

@@ -84,7 +84,11 @@ async def login(
 ):
     user = await user_repo.get_by_email_or_username(request.username)
     if not user or not verify_password(request.password, user.hashed_password):
+        from app.core.rate_limit import _get_client_ip
+        from app.monitoring import security_metrics
+
         logger.warning("login_failed", username=request.username)
+        security_metrics.record_auth_failure("password", _get_client_ip(http_request))
         raise AuthenticationError("Invalid credentials")
 
     if not user.is_active:
