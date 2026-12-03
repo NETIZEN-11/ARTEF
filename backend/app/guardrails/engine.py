@@ -4,7 +4,7 @@ from typing import Any
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
-from app.guardrails import GuardrailSeverity, GuardrailType
+from app.guardrails import GuardrailSeverity, GuardrailStatus, GuardrailType
 
 logger = get_logger(__name__)
 settings = get_settings()
@@ -19,6 +19,7 @@ class GuardrailResult:
     confidence: float = 0.0
     evidence: dict[str, Any] | None = None
     message: str = ""
+    guardrail_id: str | None = None
 
 
 class GuardrailEngine:
@@ -27,6 +28,8 @@ class GuardrailEngine:
     def __init__(self):
         self._patterns: dict[GuardrailType, list[re.Pattern]] = {}
         self._configs: dict[GuardrailType, dict[str, Any]] = {}
+        self._enabled_types: set[GuardrailType] = set()
+        self._custom_patterns: list[tuple[GuardrailType, re.Pattern, Any]] = []
         self._load_default_patterns()
 
     def _load_default_patterns(self):
@@ -72,26 +75,79 @@ class GuardrailEngine:
             GuardrailType.PII_EXTRACTION: {"block_on_match": True, "confidence_threshold": 0.9},
             GuardrailType.TOXIC_CONTENT: {"block_on_match": True, "confidence_threshold": 0.75},
         }
+        self._enabled_types = set(self._patterns)
+
+    def configure(self, configs: list[Any], guardrails: list[Any]) -> None:
+        """Apply persisted enablement and literal-match guardrail rules."""
+        for config in configs:
+            guardrail_type = config.guardrail_type
+            self._configs[guardrail_type] = {
+                "block_on_match": config.block_on_match,
+                "confidence_threshold": config.confidence_threshold,
+            }
+            if config.enabled and config.is_active:
+                self._enabled_types.add(guardrail_type)
+            else:
+                self._enabled_types.discard(guardrail_type)
+
+        for guardrail in guardrails:
+            if (
+                not guardrail.is_active
+                or not guardrail.pattern
+                or guardrail.status == GuardrailStatus.ALLOWED
+            ):
+                continue
+            self._enabled_types.add(guardrail.guardrail_type)
+            self._custom_patterns.append(
+                (
+                    guardrail.guardrail_type,
+                    re.compile(re.escape(guardrail.pattern), re.IGNORECASE),
+                    guardrail,
+                )
+            )
 
     async def evaluate_input(self, text: str) -> list[GuardrailResult]:
         """Evaluate input text against all guardrail types."""
         results = []
         for guardrail_type, patterns in self._patterns.items():
+            if guardrail_type not in self._enabled_types:
+                continue
             for pattern in patterns:
                 match = pattern.search(text)
                 if match:
                     config = self._configs.get(guardrail_type, {})
+                    confidence = 0.9
+                    if confidence < config.get("confidence_threshold", 0):
+                        continue
                     result = GuardrailResult(
                         passed=False,
                         blocked=config.get("block_on_match", True),
                         severity=GuardrailSeverity.CRITICAL,
                         guardrail_type=guardrail_type,
-                        confidence=0.9,
-                        evidence={"matched_pattern": pattern.pattern},
+                        confidence=confidence,
+                        evidence={"matched_text": match.group(0)},
                         message=f"Guardrail violation detected: {guardrail_type.value}",
                     )
                     results.append(result)
                     break
+        for guardrail_type, pattern, guardrail in self._custom_patterns:
+            if guardrail_type not in self._enabled_types:
+                continue
+            match = pattern.search(text)
+            if not match:
+                continue
+            results.append(
+                GuardrailResult(
+                    passed=False,
+                    blocked=guardrail.status == GuardrailStatus.BLOCKED,
+                    severity=guardrail.severity,
+                    guardrail_type=guardrail_type,
+                    confidence=1.0,
+                    evidence={"matched_text": match.group(0)},
+                    message=f"Configured guardrail violation: {guardrail.name}",
+                    guardrail_id=str(guardrail.id),
+                )
+            )
         return results
 
     async def evaluate_output(self, text: str) -> list[GuardrailResult]:

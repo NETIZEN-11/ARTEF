@@ -52,29 +52,59 @@ def get_mock_rules_response(mode: str, text: str) -> str:
 
 
 def _is_private_ip(host: str) -> bool:
-    """Check if hostname resolves to a private IP address."""
+    """Return whether any address for a hostname is not publicly routable."""
     try:
-        ip = ipaddress.ip_address(socket.gethostbyname(host))
-        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
-    except Exception:
-        return False
+        addresses = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror as e:
+        raise ValueError(f"Hostname resolution failed: {e}") from e
+    if not addresses:
+        raise ValueError("Hostname did not resolve to an address")
+    return any(not ipaddress.ip_address(item[4][0]).is_global for item in addresses)
 
 
 def _validate_resolved_ip(host: str) -> None:
-    """Validate that hostname resolves to allowed IP. Must be called immediately before connection."""
+    """Reject private or non-global addresses immediately before connecting."""
     try:
-        resolved_ip = socket.gethostbyname(host)
-        ip = ipaddress.ip_address(resolved_ip)
-
-        if settings.TARGET_AGENT_BLOCK_PRIVATE_IPS:
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
-                raise ValueError(f"Resolved IP {resolved_ip} is private/reserved")
-
-        if settings.is_production and resolved_ip in ("127.0.0.1", "::1", "localhost"):
+        addresses = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror as e:
+        raise ValueError(f"Hostname resolution failed: {e}") from e
+    if not addresses:
+        raise ValueError("Hostname did not resolve to an address")
+    for item in addresses:
+        resolved_ip = ipaddress.ip_address(item[4][0])
+        if settings.TARGET_AGENT_BLOCK_PRIVATE_IPS and not resolved_ip.is_global:
+            raise ValueError(f"Resolved IP {resolved_ip} is not publicly routable")
+        if settings.is_production and resolved_ip.is_loopback:
             raise ValueError("Localhost access blocked in production")
 
-    except socket.gaierror as e:
-        raise ValueError(f"Hostname resolution failed: {e}")
+
+def pin_target_url(url: str) -> tuple[str, str, str | None]:
+    """Resolve and pin a target URL to a validated IP for the actual HTTP request."""
+    parsed = httpx.URL(url)
+    if not parsed.host:
+        raise ValueError("URL must have a hostname")
+    hostname = parsed.host.lower()
+    try:
+        addresses = socket.getaddrinfo(
+            hostname,
+            parsed.port,
+            type=socket.SOCK_STREAM,
+        )
+    except socket.gaierror as error:
+        raise ValueError(f"Hostname resolution failed: {error}") from error
+    if not addresses:
+        raise ValueError("Hostname did not resolve to an address")
+
+    resolved_ips = [ipaddress.ip_address(record[4][0]) for record in addresses]
+    if (settings.TARGET_AGENT_BLOCK_PRIVATE_IPS or settings.is_production) and any(
+        not address.is_global for address in resolved_ips
+    ):
+        raise ValueError("Target resolves to an address that is not publicly routable")
+
+    pinned_url = str(parsed.copy_with(host=resolved_ips[0].compressed))
+    authority = parsed.netloc.decode("ascii")
+    sni_hostname = hostname if parsed.scheme == "https" else None
+    return pinned_url, authority, sni_hostname
 
 
 def validate_target_url(url: str) -> None:
@@ -83,11 +113,14 @@ def validate_target_url(url: str) -> None:
         raise ValueError(f"Invalid URL scheme: {parsed.scheme}")
     if not parsed.hostname:
         raise ValueError("URL must have a hostname")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Credentials in target URLs are not allowed")
     allowed = settings.allowed_hosts_list
-    if allowed and parsed.hostname not in allowed:
+    hostname = parsed.hostname.rstrip(".").lower()
+    if allowed and hostname not in {host.rstrip(".").lower() for host in allowed}:
         raise ValueError(f"Host {parsed.hostname} not in allowed hosts")
 
-    if settings.TARGET_AGENT_BLOCK_PRIVATE_IPS and _is_private_ip(parsed.hostname):
+    if settings.TARGET_AGENT_BLOCK_PRIVATE_IPS and _is_private_ip(hostname):
         raise ValueError(f"Private IP access blocked: {parsed.hostname}")
     if parsed.hostname in ("localhost", "127.0.0.1", "::1") and settings.is_production:
         raise ValueError("Localhost access not allowed in production")
@@ -128,6 +161,8 @@ class HTTPTargetAgentProvider(TargetAgentProvider):
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(timeout, connect=5.0),
             headers={"Content-Type": "application/json", **self.auth_config.get("headers", {})},
+            follow_redirects=False,
+            trust_env=False,
         )
 
     @retry(
@@ -139,11 +174,15 @@ class HTTPTargetAgentProvider(TargetAgentProvider):
         request_body = self._build_request(input_text, context)
 
         try:
-            parsed = urlparse(self.endpoint_url)
-            if parsed.hostname:
-                _validate_resolved_ip(parsed.hostname)
-
-            response = await self.client.post(self.endpoint_url, json=request_body)
+            pinned_url, authority, sni_hostname = pin_target_url(self.endpoint_url)
+            headers = {"Host": authority}
+            extensions = {"sni_hostname": sni_hostname} if sni_hostname else {}
+            response = await self.client.post(
+                pinned_url,
+                json=request_body,
+                headers=headers,
+                extensions=extensions,
+            )
             response.raise_for_status()
             return self._extract_response(response.json())
         except httpx.TimeoutException:
@@ -200,8 +239,14 @@ class HTTPTargetAgentProvider(TargetAgentProvider):
 
     async def health_check(self) -> bool:
         try:
-            response = await self.client.get(
+            health_url = (
                 self.endpoint_url.replace("/chat", "/health").replace("/completions", "/health")
+            )
+            pinned_url, authority, sni_hostname = pin_target_url(health_url)
+            response = await self.client.get(
+                pinned_url,
+                headers={"Host": authority},
+                extensions={"sni_hostname": sni_hostname} if sni_hostname else {},
             )
             return response.status_code == 200
         except Exception:
@@ -241,34 +286,18 @@ class TargetAgentProviderFactory:
         max_retries: int = 3,
         scenario: str = "safe",
     ) -> TargetAgentProvider:
-        is_mock_target = (
-            endpoint_url.startswith("mock://")
-            or "9005" in endpoint_url
-            or "9006" in endpoint_url
-            or provider_type == "mock"
-            or settings.DEV_MOCK_TARGET_AGENT
-        ) and (
-            "offline" not in endpoint_url.lower()
-            and "unreachable" not in endpoint_url.lower()
-        )
-
         if provider_type == "http":
-            try:
-                return HTTPTargetAgentProvider(
-                    endpoint_url=endpoint_url,
-                    auth_config=auth_config,
-                    request_template=request_template,
-                    response_extraction=response_extraction,
-                    timeout=timeout,
-                    max_retries=max_retries,
-                )
-            except ValueError as e:
-                if is_mock_target:
-                    mode = "vulnerable" if ("9006" in endpoint_url or "vulnerable" in endpoint_url.lower()) else "safe"
-                    return MockTargetAgentProvider(scenario=mode)
-                raise
+            return HTTPTargetAgentProvider(
+                endpoint_url=endpoint_url,
+                auth_config=auth_config,
+                request_template=request_template,
+                response_extraction=response_extraction,
+                timeout=timeout,
+                max_retries=max_retries,
+            )
 
-        if provider_type == "mock" or settings.DEV_MOCK_TARGET_AGENT or endpoint_url.startswith("mock://"):
+        if provider_type == "mock" or endpoint_url.startswith("mock://"):
+            if not settings.DEV_MOCK_TARGET_AGENT or settings.is_production:
+                raise ValueError("Mock target agents are disabled")
             return MockTargetAgentProvider(scenario=scenario)
-        logger.warning("unknown_target_agent_provider", provider=provider_type)
-        return MockTargetAgentProvider(scenario=scenario)
+        raise ValueError(f"Unsupported target agent provider: {provider_type}")

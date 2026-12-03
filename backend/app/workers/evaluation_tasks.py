@@ -9,6 +9,7 @@ from app.core.database import create_task_session_maker
 from app.core.database import get_async_session
 from app.core.logging import get_logger
 from app.core.config import get_settings
+from app.monitoring import security_monitor
 from app.domain.enums import RunStatus
 from app.models.run import Run
 from app.repositories.runs import RunRepository
@@ -32,12 +33,14 @@ async def _evaluate(run_uuid: UUID) -> str | None:
         async with session_maker() as session:
             try:
                 gate_result = await EvaluationPipeline(session).run(run_uuid)
-                return gate_result.decision if gate_result else None
             except Exception as e:
                 logger.exception("evaluation_task_failed", run_id=str(run_uuid), error=str(e))
                 await session.rollback()
                 await mark_run_failed(session, run_uuid, f"Pipeline error: {e}")
+                await security_monitor.check_usage(session)
                 return None
+            await security_monitor.check_usage(session)
+            return gate_result.decision if gate_result else None
     finally:
         await task_engine.dispose()
 

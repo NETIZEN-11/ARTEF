@@ -478,6 +478,8 @@ async def get_config(
         "embedding_model": settings.EMBEDDING_MODEL,
         "cost_per_run_limit": settings.COST_PER_RUN_LIMIT_USD,
         "cost_daily_limit": settings.COST_DAILY_LIMIT_USD,
+        "token_per_run_limit": settings.TOKEN_PER_RUN_LIMIT,
+        "token_daily_limit": settings.TOKEN_DAILY_LIMIT,
         "retention_days": {
             "transcripts": settings.TRANSCRIPT_RETENTION_DAYS,
             "critical_findings": settings.CRITICAL_FINDINGS_RETENTION_DAYS,

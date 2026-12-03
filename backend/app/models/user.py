@@ -88,6 +88,27 @@ class User(Base):
     __table_args__ = (Index("ix_users_email_active", "email", "is_active"),)
 
 
+class RefreshTokenRecord(Base):
+    __tablename__ = "refresh_tokens"
+
+    token_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        UUIDString(), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    family_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    replaced_by_token_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        Index("ix_refresh_tokens_user_revoked", "user_id", "revoked_at"),
+        Index("ix_refresh_tokens_family_revoked", "family_id", "revoked_at"),
+    )
+
+
 class Role(Base):
     __tablename__ = "roles"
 

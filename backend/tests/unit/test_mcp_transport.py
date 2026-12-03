@@ -72,15 +72,24 @@ async def test_mcp_streamable_http_forwards_json_rpc_and_session_id():
     with (
         patch("app.mcp.httpx.AsyncClient", return_value=upstream_client),
         patch("app.mcp.validate_target_url"),
-        patch("app.mcp._validate_resolved_ip"),
+        patch(
+            "app.mcp.pin_target_url",
+            return_value=(
+                "https://203.0.113.8/rpc",
+                "mcp.example.test",
+                "mcp.example.test",
+            ),
+        ),
     ):
         response = await proxy_mcp_protocol(payload, incoming, db, SimpleNamespace(sub="user"))
 
     method, url, request_options = upstream_client.request
     assert method == "POST"
-    assert url == config.endpoint_url
+    assert url == "https://203.0.113.8/rpc"
     assert request_options["json"] == {"jsonrpc": "2.0", "method": "tools/list", "id": 1}
     assert request_options["headers"]["Mcp-Session-Id"] == "existing-session"
+    assert request_options["headers"]["Host"] == "mcp.example.test"
+    assert request_options["extensions"]["sni_hostname"] == "mcp.example.test"
     assert response.status_code == HTTPStatus.OK
     assert response.headers["mcp-session-id"] == "session-123"
     assert response.body.endswith(b'"tools":[]}}')

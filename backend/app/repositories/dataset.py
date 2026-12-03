@@ -61,7 +61,7 @@ class DatasetRepository(BaseRepository[Dataset]):
 
 class DatasetVersionRepository(BaseRepository[DatasetVersion]):
     def __init__(self, session: "AsyncSession"):
-        super().__init__(session, DatasetVersion)
+        super().__init__(DatasetVersion, session)
 
     async def get_latest(self, dataset_id: UUID) -> DatasetVersion | None:
         stmt = (
@@ -104,7 +104,7 @@ class DatasetVersionRepository(BaseRepository[DatasetVersion]):
 
 class DatasetSplitRepository(BaseRepository[DatasetSplit]):
     def __init__(self, session: "AsyncSession"):
-        super().__init__(session, DatasetSplit)
+        super().__init__(DatasetSplit, session)
 
     async def get_by_version_and_name(
         self, dataset_version_id: UUID, split_name: str

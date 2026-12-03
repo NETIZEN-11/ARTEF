@@ -9,6 +9,7 @@ from app.api.v1 import (
     datasets,
     guardrails,
     health,
+    integrations,
     matrices,
     mcp,
     rag,
@@ -29,6 +30,7 @@ from app.api.v1.code_scanning import router as code_scanning_router
 api_router = APIRouter()
 
 api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
+api_router.include_router(integrations.router, prefix="/integrations", tags=["integrations"])
 api_router.include_router(contact.router, tags=["contact"])  # Public endpoint, no auth required
 api_router.include_router(users.router, prefix="/users", tags=["users"])
 api_router.include_router(agents.router, prefix="/agents", tags=["agents"])

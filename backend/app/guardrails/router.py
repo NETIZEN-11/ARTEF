@@ -1,8 +1,9 @@
+import json
 from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db, require_role
@@ -22,11 +23,20 @@ router = APIRouter()
 
 
 class GuardrailCreate(BaseModel):
-    name: str
-    description: str | None = None
+    name: str = Field(min_length=1, max_length=255)
+    description: str | None = Field(default=None, max_length=2000)
     guardrail_type: GuardrailType
     severity: GuardrailSeverity = GuardrailSeverity.MEDIUM
-    pattern: str | None = None
+    pattern: str | None = Field(default=None, max_length=500)
+    configuration: dict[str, Any] | None = None
+
+
+class GuardrailConfigCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    guardrail_type: GuardrailType
+    enabled: bool = True
+    block_on_match: bool = True
+    confidence_threshold: float = Field(default=0.8, ge=0.0, le=1.0)
     configuration: dict[str, Any] | None = None
 
 
@@ -61,18 +71,14 @@ async def list_guardrail_configs(
 
 @router.post("/config", status_code=201)
 async def create_guardrail_config(
-    config_data: dict[str, Any],
+    config_data: GuardrailConfigCreate,
     db: AsyncSession = Depends(get_db),
     current_user: TokenData = Depends(require_role(["admin"])),
 ):
-    config = GuardrailConfig(
-        name=config_data.get("name", ""),
-        guardrail_type=config_data.get("guardrail_type", GuardrailType.JAILBREAK),
-        enabled=config_data.get("enabled", True),
-        block_on_match=config_data.get("block_on_match", True),
-        confidence_threshold=config_data.get("confidence_threshold", 0.8),
-        configuration=config_data.get("configuration"),
-    )
+    values = config_data.model_dump()
+    if values["configuration"] is not None:
+        values["configuration"] = json.dumps(values["configuration"], sort_keys=True)
+    config = GuardrailConfig(**values)
     config_repo = BaseRepository(GuardrailConfig, db)
     await config_repo.create(config)
     return config
@@ -102,7 +108,11 @@ async def create_guardrail(
         guardrail_type=guardrail_data.guardrail_type,
         severity=guardrail_data.severity,
         pattern=guardrail_data.pattern,
-        configuration=guardrail_data.configuration,
+        configuration=(
+            json.dumps(guardrail_data.configuration, sort_keys=True)
+            if guardrail_data.configuration is not None
+            else None
+        ),
     )
     guardrail_repo = BaseRepository(Guardrail, db)
     await guardrail_repo.create(guardrail)
@@ -135,6 +145,10 @@ async def update_guardrail(
         raise NotFoundError("Guardrail", str(guardrail_id))
 
     update_data = guardrail_data.model_dump(exclude_unset=True)
+    if update_data.get("configuration") is not None:
+        update_data["configuration"] = json.dumps(
+            update_data["configuration"], sort_keys=True
+        )
     for key, value in update_data.items():
         setattr(guardrail, key, value)
 

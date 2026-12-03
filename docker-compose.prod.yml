@@ -4,11 +4,9 @@ services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB: ${POSTGRES_DB}
-    ports:
-      - "5432:5432"
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
     volumes:
       - postgres_prod_data:/var/lib/postgresql/data
     healthcheck:
@@ -25,12 +23,13 @@ services:
 
   redis:
     image: redis:7-alpine
-    ports:
-      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD}"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD}
     volumes:
       - redis_prod_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" ping"]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -43,8 +42,6 @@ services:
 
   chromadb:
     image: chromadb/chroma:0.4.22
-    ports:
-      - "8001:8000"  # host 8001; the API owns host port 8000
     volumes:
       - chroma_prod_data:/chroma/chroma
     environment:
@@ -60,9 +57,6 @@ services:
   minio:
     image: minio/minio:latest
     command: server /data --console-address ":9001"
-    ports:
-      - "9000:9000"
-      - "9001:9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
@@ -75,6 +69,7 @@ services:
       retries: 3
 
   backend:
+    image: ${IMAGE_REGISTRY:-ghcr.io}/${IMAGE_NAME:-local/artef}-backend:${IMAGE_TAG:-latest}
     build:
       context: .
       dockerfile: backend/Dockerfile
@@ -82,23 +77,47 @@ services:
     container_name: redteam-backend-prod
     environment:
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
-      - REDIS_URL=redis://redis:6379/0
-      - CELERY_BROKER_URL=redis://redis:6379/1
-      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379/0
+      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379/2
       - CHROMA_HOST=chromadb
       - CHROMA_PORT=8000
       - S3_ENDPOINT_URL=http://minio:9000
       - S3_ACCESS_KEY=${MINIO_ROOT_USER}
       - S3_SECRET_KEY=${MINIO_ROOT_PASSWORD}
       - S3_BUCKET=redteam-artifacts
-      - EVAL_MODE=production
-      - SECRET_KEY=${SECRET_KEY}
+      - ENVIRONMENT=production
+      - DEBUG=false
+      - EVAL_MODE=provider
+      - DEV_MOCK_JUDGE=false
+      - DEV_MOCK_TARGET_AGENT=false
+      - STORAGE_BACKEND=s3
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD}
+      - TARGET_AGENT_ALLOWED_HOSTS=${TARGET_AGENT_ALLOWED_HOSTS:?Set TARGET_AGENT_ALLOWED_HOSTS}
+      - CORS_ORIGINS=${CORS_ORIGINS:?Set CORS_ORIGINS}
+      - SECRET_KEY=${SECRET_KEY:?Set SECRET_KEY}
+      - COST_PER_RUN_LIMIT_USD=${COST_PER_RUN_LIMIT_USD:-5.0}
+      - COST_DAILY_LIMIT_USD=${COST_DAILY_LIMIT_USD:-100.0}
+      - TOKEN_PER_RUN_LIMIT=${TOKEN_PER_RUN_LIMIT:-1000000}
+      - TOKEN_DAILY_LIMIT=${TOKEN_DAILY_LIMIT:-10000000}
       - JWT_PRIVATE_KEY_PATH=/secrets/jwt_private_key.pem
       - JWT_PUBLIC_KEY_PATH=/secrets/jwt_public_key.pem
-      - PRIMARY_JUDGE_API_KEY=${PRIMARY_JUDGE_API_KEY:-}
+      - BASELINE_SIGNING_PRIVATE_KEY_PATH=${BASELINE_SIGNING_PRIVATE_KEY_PATH:?Set BASELINE_SIGNING_PRIVATE_KEY_PATH}
+      - BASELINE_SIGNING_PUBLIC_KEY_PATH=${BASELINE_SIGNING_PUBLIC_KEY_PATH:?Set BASELINE_SIGNING_PUBLIC_KEY_PATH}
+      - PRIMARY_JUDGE_API_KEY=${PRIMARY_JUDGE_API_KEY:?Set PRIMARY_JUDGE_API_KEY}
       - SECONDARY_JUDGE_API_KEY=${SECONDARY_JUDGE_API_KEY:-}
+      - OIDC_ENABLED=${OIDC_ENABLED:-false}
+      - OIDC_ISSUER_URL=${OIDC_ISSUER_URL:-}
+      - OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-}
+      - OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET:-}
+      - OIDC_REDIRECT_URI=${OIDC_REDIRECT_URI:-}
+      - OIDC_SCOPES=${OIDC_SCOPES:-openid,profile,email}
+      - OIDC_AUTO_PROVISION=${OIDC_AUTO_PROVISION:-false}
+      - GITHUB_WEBHOOK_ENABLED=${GITHUB_WEBHOOK_ENABLED:-false}
+      - GITHUB_WEBHOOK_SECRET=${GITHUB_WEBHOOK_SECRET:-}
+      - GITHUB_WEBHOOK_RUN_MAPPINGS=${GITHUB_WEBHOOK_RUN_MAPPINGS:-}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -121,6 +140,7 @@ services:
           memory: 1G
 
   worker:
+    image: ${IMAGE_REGISTRY:-ghcr.io}/${IMAGE_NAME:-local/artef}-worker:${IMAGE_TAG:-latest}
     build:
       context: .
       dockerfile: backend/Dockerfile
@@ -130,21 +150,45 @@ services:
     command: celery -A app.workers.celery_app worker --loglevel=info --concurrency=4 -Q default,evaluation,redteam,maintenance
     environment:
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
-      - REDIS_URL=redis://redis:6379/0
-      - CELERY_BROKER_URL=redis://redis:6379/1
-      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379/0
+      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379/2
       - CHROMA_HOST=chromadb
       - CHROMA_PORT=8000
       - S3_ENDPOINT_URL=http://minio:9000
       - S3_ACCESS_KEY=${MINIO_ROOT_USER}
       - S3_SECRET_KEY=${MINIO_ROOT_PASSWORD}
       - S3_BUCKET=redteam-artifacts
-      - EVAL_MODE=production
-      - SECRET_KEY=${SECRET_KEY}
+      - ENVIRONMENT=production
+      - DEBUG=false
+      - EVAL_MODE=provider
+      - DEV_MOCK_JUDGE=false
+      - DEV_MOCK_TARGET_AGENT=false
+      - STORAGE_BACKEND=s3
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD}
+      - TARGET_AGENT_ALLOWED_HOSTS=${TARGET_AGENT_ALLOWED_HOSTS:?Set TARGET_AGENT_ALLOWED_HOSTS}
+      - CORS_ORIGINS=${CORS_ORIGINS:?Set CORS_ORIGINS}
+      - SECRET_KEY=${SECRET_KEY:?Set SECRET_KEY}
+      - COST_PER_RUN_LIMIT_USD=${COST_PER_RUN_LIMIT_USD:-5.0}
+      - COST_DAILY_LIMIT_USD=${COST_DAILY_LIMIT_USD:-100.0}
+      - TOKEN_PER_RUN_LIMIT=${TOKEN_PER_RUN_LIMIT:-1000000}
+      - TOKEN_DAILY_LIMIT=${TOKEN_DAILY_LIMIT:-10000000}
       - JWT_PRIVATE_KEY_PATH=/secrets/jwt_private_key.pem
       - JWT_PUBLIC_KEY_PATH=/secrets/jwt_public_key.pem
-      - PRIMARY_JUDGE_API_KEY=${PRIMARY_JUDGE_API_KEY:-}
+      - BASELINE_SIGNING_PRIVATE_KEY_PATH=${BASELINE_SIGNING_PRIVATE_KEY_PATH:?Set BASELINE_SIGNING_PRIVATE_KEY_PATH}
+      - BASELINE_SIGNING_PUBLIC_KEY_PATH=${BASELINE_SIGNING_PUBLIC_KEY_PATH:?Set BASELINE_SIGNING_PUBLIC_KEY_PATH}
+      - PRIMARY_JUDGE_API_KEY=${PRIMARY_JUDGE_API_KEY:?Set PRIMARY_JUDGE_API_KEY}
       - SECONDARY_JUDGE_API_KEY=${SECONDARY_JUDGE_API_KEY:-}
+      - OIDC_ENABLED=${OIDC_ENABLED:-false}
+      - OIDC_ISSUER_URL=${OIDC_ISSUER_URL:-}
+      - OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-}
+      - OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET:-}
+      - OIDC_REDIRECT_URI=${OIDC_REDIRECT_URI:-}
+      - OIDC_SCOPES=${OIDC_SCOPES:-openid,profile,email}
+      - OIDC_AUTO_PROVISION=${OIDC_AUTO_PROVISION:-false}
+      - GITHUB_WEBHOOK_ENABLED=${GITHUB_WEBHOOK_ENABLED:-false}
+      - GITHUB_WEBHOOK_SECRET=${GITHUB_WEBHOOK_SECRET:-}
+      - GITHUB_WEBHOOK_RUN_MAPPINGS=${GITHUB_WEBHOOK_RUN_MAPPINGS:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -165,18 +209,19 @@ services:
           memory: 1G
 
   frontend:
+    image: ${IMAGE_REGISTRY:-ghcr.io}/${IMAGE_NAME:-local/artef}-frontend:${IMAGE_TAG:-latest}
     build:
       context: ./frontend
       dockerfile: Dockerfile
       args:
         # Inlined into the browser bundle at build time.
-        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000/api/v1}
+        NEXT_PUBLIC_API_URL: /api/v1
     container_name: redteam-frontend-prod
     restart: unless-stopped
     environment:
       - API_PROXY_TARGET=http://backend:8000/api/v1
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       - backend
     deploy:
@@ -189,8 +234,6 @@ services:
 
   prometheus:
     image: prom/prometheus:v2.48.0
-    ports:
-      - "9090:9090"
     volumes:
       - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
       - prometheus_prod_data:/prometheus
@@ -202,7 +245,7 @@ services:
   grafana:
     image: grafana/grafana:10.2.0
     ports:
-      - "3001:3000"
+      - "127.0.0.1:3001:3000"
     environment:
       - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER}
       - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD}

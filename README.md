@@ -380,8 +380,34 @@ If a local PostgreSQL already uses port 5432, start with `POSTGRES_HOST_PORT=543
 MinIO (object storage) is optional and not started by default; the `minio/minio` image is no
 longer published on Docker Hub (see the `storage` profile in `docker-compose.yml`).
 
-`docker-compose.prod.yml` builds the production images; it expects a root `.env` with
-`POSTGRES_*`, `MINIO_ROOT_*`, `SECRET_KEY` and JWT keys in `./secrets/`.
+`docker-compose.prod.yml` builds the production images; it expects a root `.env` populated
+from `.env.production.template`, JWT keys in `./secrets/`, and mounted Ed25519
+baseline-signing keys. Production also requires an explicit target-host allowlist, CORS
+origins, authenticated Redis, and S3-compatible storage. Replace every template placeholder
+with deployment-specific values and verify that configured key paths exist before starting
+the stack. Do not commit the populated `.env` or private keys.
+
+### Integrations and data controls
+
+- **OIDC:** Set `OIDC_ENABLED=true`, configure the issuer and client credentials, and set
+  `OIDC_REDIRECT_URI` to the frontend `/auth/callback` URL registered with the identity
+  provider. Automatic account provisioning is disabled unless `OIDC_AUTO_PROVISION=true`.
+- **GitHub webhooks:** Set `GITHUB_WEBHOOK_ENABLED=true` and a private webhook secret. The
+  receiver verifies GitHub's raw-body HMAC signature, enforces a 2 MiB payload limit, and
+  deduplicates delivery IDs. Configure `GITHUB_WEBHOOK_RUN_MAPPINGS` as a JSON object mapping
+  each allowed `owner/repository` to its `suite_id` and `target_agent_id`; eligible
+  `opened`, `reopened`, and `synchronize` events then queue an evaluation and persist its run
+  ID. Unmapped repositories are recorded without triggering a run. Publishing GitHub check
+  results is not yet implemented.
+- **Datasets:** CSV and JSON uploads are parsed and persisted with checksums and version
+  metadata (10 MiB and 100,000-record limits). Splits are deterministic for a given seed and
+  are persisted with their dataset version.
+- **Baseline signatures:** Configure a matching Ed25519 private/public key pair through
+  `BASELINE_SIGNING_PRIVATE_KEY_PATH` and `BASELINE_SIGNING_PUBLIC_KEY_PATH`. Private keys
+  must remain mounted read-only and outside source control.
+- **Target agents:** Configure `TARGET_AGENT_ALLOWED_HOSTS` in production. Requests are
+  resolved and pinned to a validated public IP, redirects and environment proxies are
+  disabled, and HTTPS retains the original host for `Host` and TLS SNI.
 
 ### Database schema and migrations
 
@@ -447,6 +473,10 @@ Interactive documentation: `http://localhost:8000/docs`. Main endpoints (all und
 | `GET` | `/runs/{id}/results` | Per-test verdicts |
 | `GET` | `/regressions/run/{run_id}` | Regressions with persisted severity |
 | `GET/POST` | `/baselines/` | List / approve a finished run as the suite baseline |
+| `GET` | `/baselines/{id}/signature` | Verify a baseline's Ed25519 signature |
+| `POST` | `/datasets/`, `/datasets/{id}/upload`, `/datasets/{id}/split` | Create, ingest, version, and split datasets |
+| `GET/POST` | `/auth/oidc/availability`, `/auth/oidc/start`, `/auth/oidc/callback` | Optional OIDC login flow |
+| `POST` | `/integrations/github/webhook` | Verify and persist GitHub webhook deliveries |
 | `GET` | `/reviews/` | Human review queue |
 | `POST` | `/reviews/{id}/label` | Label a review item |
 | `POST` | `/redteam/run` | Multi-turn red-team session against an agent |
@@ -460,8 +490,31 @@ Interactive documentation: `http://localhost:8000/docs`. Main endpoints (all und
 request and fails the build if a seeded regression is not detected and blocked.
 `ci.yml` runs static checks, backend and frontend tests, the production frontend build and
 the Docker image builds. `security-scan.yml` runs pip-audit, bandit and pnpm audit
-(report-only for now) plus the model-scanner tests. `deploy.yml` is a manual placeholder:
-its deployment steps are not implemented.
+(report-only for now) plus the model-scanner tests. `deploy.yml` manually builds and pushes
+images to GHCR, runs an image health check, deploys to a Docker Compose staging host over
+SSH with strict host-key verification, applies Alembic migrations, then probes the deployed
+API and frontend.
+
+Configure these values in the GitHub `staging` environment:
+
+| Kind | Name | Purpose |
+|:---|:---|:---|
+| Secret | `STAGING_SSH_HOST` | Staging server address |
+| Secret | `STAGING_SSH_USER` | SSH deployment account |
+| Secret | `STAGING_SSH_PRIVATE_KEY` | Private key for the deployment account |
+| Secret | `STAGING_SSH_KNOWN_HOSTS` | Pinned `known_hosts` entry; the workflow does not trust `ssh-keyscan` at deploy time |
+| Variable | `STAGING_DEPLOY_PATH` | Absolute server directory containing `.env`, `secrets/`, and Compose support files |
+| Variable | `STAGING_BASE_URL` | HTTPS origin used for post-deployment health checks |
+
+The staging host must have Docker Compose installed, the production `.env` and mounted keys
+provisioned, and registry read access to the GHCR images. The workflow intentionally does
+not deploy to production; a production rollout needs a separately configured environment
+and approval policy.
+
+Cost and token usage limits are configurable with `COST_PER_RUN_LIMIT_USD`,
+`COST_DAILY_LIMIT_USD`, `TOKEN_PER_RUN_LIMIT`, and `TOKEN_DAILY_LIMIT`. Completed evaluations
+and the monitoring dashboard check these limits and persist deduplicated alerts in
+`security_events`; the dashboard exposes the most recent alerts.
 
 Gate rules (`backend/app/domain/policies.py`):
 

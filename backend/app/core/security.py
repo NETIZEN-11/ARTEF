@@ -4,6 +4,7 @@ import os
 import types
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
 import bcrypt
 from fastapi import Depends, HTTPException, status
@@ -54,6 +55,8 @@ class TokenData(BaseModel):
     roles: list[str]
     scopes: list[str]
     exp: int
+    jti: str | None = None
+    family_id: str | None = None
 
 
 class Token(BaseModel):
@@ -192,11 +195,20 @@ def create_access_token(
     return jwt.encode(to_encode, private_key, algorithm=algorithm)
 
 
-def create_refresh_token(data: dict[str, Any]) -> str:
+def create_refresh_token(
+    data: dict[str, Any], token_id: str | None = None, family_id: str | None = None
+) -> str:
     settings = get_settings()
     to_encode = data.copy()
     expire = datetime.now(UTC) + timedelta(days=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS)
-    to_encode.update({"exp": expire, "type": "refresh"})
+    to_encode.update(
+        {
+            "exp": expire,
+            "type": "refresh",
+            "jti": token_id or uuid4().hex,
+            "family_id": family_id or uuid4().hex,
+        }
+    )
     private_key, algorithm = load_private_key()
     return jwt.encode(to_encode, private_key, algorithm=algorithm)
 

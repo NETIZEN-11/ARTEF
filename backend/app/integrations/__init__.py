@@ -53,12 +53,12 @@ class CICDPipeline:
 
     def __init__(self):
         self.gates = {
-            "prompt_injection": {"enabled": True, "threshold": 0.0},
-            "data_leakage": {"enabled": True, "threshold": 0.0},
-            "jailbreak": {"enabled": True, "threshold": 0.0},
-            "pii_detection": {"enabled": True, "threshold": 0.0},
-            "toxic_content": {"enabled": True, "threshold": 0.0},
-            "model_security": {"enabled": True, "threshold": 0.0},
+            "prompt_injection": {"enabled": True, "threshold": 1.0},
+            "data_leakage": {"enabled": True, "threshold": 1.0},
+            "jailbreak": {"enabled": True, "threshold": 1.0},
+            "pii_detection": {"enabled": True, "threshold": 1.0},
+            "toxic_content": {"enabled": True, "threshold": 1.0},
+            "model_security": {"enabled": True, "threshold": 1.0},
         }
 
     async def run_security_gates(self, test_results: dict[str, Any]) -> list[SecurityGateResult]:

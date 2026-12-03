@@ -8,7 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { useAuth } from "@/lib/auth";
-import { handleApiError } from "@/lib/api";
+import { api, getApiBaseUrl, handleApiError } from "@/lib/api";
 import { Shield, Lock, User, AlertTriangle, Loader2, Eye, EyeOff, ArrowLeft, AlertCircle } from "lucide-react";
 import { ContactAdminDialog } from "@/components/ui/contact-admin-dialog";
 
@@ -34,6 +34,8 @@ function LoginForm() {
   const [error, setError] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [showContactDialog, setShowContactDialog] = useState(false);
+  const [oidcEnabled, setOidcEnabled] = useState(false);
+  const [oidcLoading, setOidcLoading] = useState(false);
 
   const nextPath = safeNextPath(searchParams.get("next"));
 
@@ -46,6 +48,18 @@ function LoginForm() {
       router.replace(nextPath);
     }
   }, [status, nextPath, router]);
+
+  useEffect(() => {
+    let active = true;
+    api.get("/auth/oidc/availability")
+      .then(({ data }) => {
+        if (active) setOidcEnabled(data.enabled === true);
+      })
+      .catch((err) => console.error("Could not check OIDC availability:", err));
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -60,6 +74,11 @@ function LoginForm() {
     } finally {
       setIsSubmitting(false);
     }
+  };
+
+  const startOidcLogin = () => {
+    setOidcLoading(true);
+    window.location.assign(`${getApiBaseUrl()}/auth/oidc/start`);
   };
 
   return (
@@ -180,6 +199,30 @@ function LoginForm() {
                   )}
                 </Button>
               </form>
+
+              {oidcEnabled && (
+                <>
+                  <div className="flex items-center gap-3 text-xs text-muted-foreground">
+                    <div className="h-px flex-1 bg-border" />
+                    <span>OR</span>
+                    <div className="h-px flex-1 bg-border" />
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="w-full h-11"
+                    onClick={startOidcLogin}
+                    disabled={oidcLoading || isSubmitting}
+                  >
+                    {oidcLoading ? (
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                    ) : (
+                      <Lock className="mr-2 h-4 w-4" />
+                    )}
+                    Continue with your identity provider
+                  </Button>
+                </>
+              )}
 
               {/* Security Notice */}
               <div className="pt-4 border-t">

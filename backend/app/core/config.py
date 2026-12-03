@@ -1,7 +1,16 @@
 from functools import lru_cache
+import json
+import os
+import re
+from uuid import UUID
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class GitHubWebhookRunMapping(BaseModel):
+    suite_id: UUID
+    target_agent_id: UUID
 
 
 class Settings(BaseSettings):
@@ -25,6 +34,7 @@ class Settings(BaseSettings):
     DATABASE_POOL_TIMEOUT: int = 30
 
     REDIS_URL: str = "redis://localhost:6379/0"
+    REDIS_PASSWORD: str = ""
     REDIS_MAX_CONNECTIONS: int = 50
 
     CELERY_BROKER_URL: str = "redis://localhost:6379/1"
@@ -99,11 +109,19 @@ class Settings(BaseSettings):
     JWT_PUBLIC_KEY_PATH: str = ""
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     JWT_REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    BASELINE_SIGNING_PRIVATE_KEY_PATH: str = ""
+    BASELINE_SIGNING_PUBLIC_KEY_PATH: str = ""
 
     OIDC_ISSUER_URL: str = ""
     OIDC_CLIENT_ID: str = ""
     OIDC_CLIENT_SECRET: str = ""
     OIDC_SCOPES: str = "openid,profile,email"
+    OIDC_ENABLED: bool = False
+    OIDC_REDIRECT_URI: str = ""
+    OIDC_AUTO_PROVISION: bool = False
+    GITHUB_WEBHOOK_ENABLED: bool = False
+    GITHUB_WEBHOOK_SECRET: str = ""
+    GITHUB_WEBHOOK_RUN_MAPPINGS: str = "{}"
     MCP_UPSTREAM_AUTH_TOKEN: str = ""
 
     CORS_ORIGINS: str | list[str] = ""
@@ -144,9 +162,11 @@ class Settings(BaseSettings):
     REDTEAM_MAX_TURNS: int = 8
     REDTEAM_TURN_TIMEOUT_SECONDS: int = 30
 
-    COST_PER_RUN_LIMIT_USD: float = 5.0
-    COST_DAILY_LIMIT_USD: float = 100.0
+    COST_PER_RUN_LIMIT_USD: float = Field(default=5.0, gt=0)
+    COST_DAILY_LIMIT_USD: float = Field(default=100.0, gt=0)
     COST_TRACKING_ENABLED: bool = True
+    TOKEN_PER_RUN_LIMIT: int = Field(default=1_000_000, gt=0)
+    TOKEN_DAILY_LIMIT: int = Field(default=10_000_000, gt=0)
 
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "json"
@@ -193,6 +213,9 @@ class Settings(BaseSettings):
         if not self.is_production:
             return self
 
+        if self.DEBUG:
+            raise ValueError("DEBUG must be false in production")
+
         if len(self.SECRET_KEY) < 32:
             raise ValueError("SECRET_KEY must be at least 32 characters in production")
 
@@ -209,6 +232,15 @@ class Settings(BaseSettings):
         if self.STORAGE_BACKEND == "s3" and not (self.S3_ACCESS_KEY and self.S3_SECRET_KEY):
             raise ValueError("S3 credentials are required when STORAGE_BACKEND=s3")
 
+        if self.STORAGE_BACKEND not in {"local", "s3"}:
+            raise ValueError("STORAGE_BACKEND must be either 'local' or 's3'")
+
+        if not self.REDIS_PASSWORD:
+            raise ValueError("REDIS_PASSWORD is required in production")
+
+        if not self.allowed_hosts_list:
+            raise ValueError("TARGET_AGENT_ALLOWED_HOSTS must be configured in production")
+
         if self.EVAL_MODE == "local":
             raise ValueError(
                 "EVAL_MODE=local uses the deterministic mock judge and must not be used "
@@ -220,7 +252,65 @@ class Settings(BaseSettings):
                 "DEV_MOCK_JUDGE and DEV_MOCK_TARGET_AGENT must be disabled in production"
             )
 
+        if self.OIDC_ENABLED:
+            if not all(
+                (
+                    self.OIDC_ISSUER_URL,
+                    self.OIDC_CLIENT_ID,
+                    self.OIDC_CLIENT_SECRET,
+                    self.OIDC_REDIRECT_URI,
+                )
+            ):
+                raise ValueError(
+                    "OIDC_ISSUER_URL, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, and "
+                    "OIDC_REDIRECT_URI are required when OIDC_ENABLED=true"
+                )
+            if not self.OIDC_ISSUER_URL.startswith("https://") or not self.OIDC_REDIRECT_URI.startswith("https://"):
+                raise ValueError("OIDC issuer and redirect URI must use HTTPS in production")
+
+        for key_name, path in (
+            ("BASELINE_SIGNING_PRIVATE_KEY_PATH", self.BASELINE_SIGNING_PRIVATE_KEY_PATH),
+            ("BASELINE_SIGNING_PUBLIC_KEY_PATH", self.BASELINE_SIGNING_PUBLIC_KEY_PATH),
+        ):
+            if not path or not os.path.isfile(path):
+                raise ValueError(f"{key_name} must point to a readable key file in production")
+
+        if self.GITHUB_WEBHOOK_ENABLED and not self.GITHUB_WEBHOOK_SECRET:
+            raise ValueError("GITHUB_WEBHOOK_SECRET is required when GitHub webhooks are enabled")
+        if self.GITHUB_WEBHOOK_ENABLED and len(self.GITHUB_WEBHOOK_SECRET) < 32:
+            raise ValueError("GITHUB_WEBHOOK_SECRET must be at least 32 characters")
+        if self.GITHUB_WEBHOOK_ENABLED and not self.github_webhook_run_mappings:
+            raise ValueError(
+                "GITHUB_WEBHOOK_RUN_MAPPINGS must include repositories when webhooks are enabled"
+            )
+
         return self
+
+    @field_validator("GITHUB_WEBHOOK_RUN_MAPPINGS", mode="before")
+    @classmethod
+    def validate_github_webhook_run_mappings(cls, value: str | dict | None) -> str:
+        if value is None or value == "":
+            value = "{}"
+        try:
+            mappings = json.loads(value) if isinstance(value, str) else value
+        except json.JSONDecodeError as error:
+            raise ValueError("GITHUB_WEBHOOK_RUN_MAPPINGS must be valid JSON") from error
+        if not isinstance(mappings, dict):
+            raise ValueError("GITHUB_WEBHOOK_RUN_MAPPINGS must be a JSON object")
+
+        normalized = {}
+        for repository, mapping in mappings.items():
+            if not isinstance(repository, str) or not re.fullmatch(
+                r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository
+            ):
+                raise ValueError("GitHub repository mappings must use owner/repository names")
+            repository_key = repository.casefold()
+            if repository_key in normalized:
+                raise ValueError("GitHub repository mappings must not contain duplicate names")
+            normalized[repository_key] = GitHubWebhookRunMapping.model_validate(mapping).model_dump(
+                mode="json"
+            )
+        return json.dumps(normalized)
 
     @field_validator("TARGET_AGENT_ALLOWED_HOSTS")
     @classmethod
@@ -240,6 +330,14 @@ class Settings(BaseSettings):
         if isinstance(self.TARGET_AGENT_ALLOWED_HOSTS, list):
             return self.TARGET_AGENT_ALLOWED_HOSTS
         return self.parse_allowed_hosts(self.TARGET_AGENT_ALLOWED_HOSTS)
+
+    @property
+    def github_webhook_run_mappings(self) -> dict[str, GitHubWebhookRunMapping]:
+        mappings = json.loads(self.GITHUB_WEBHOOK_RUN_MAPPINGS)
+        return {
+            repository: GitHubWebhookRunMapping.model_validate(mapping)
+            for repository, mapping in mappings.items()
+        }
 
     @property
     def is_production(self) -> bool:

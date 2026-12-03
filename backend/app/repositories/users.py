@@ -1,10 +1,11 @@
+from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models.user import Permission, Role, User
+from app.models.user import Permission, RefreshTokenRecord, Role, User
 from app.repositories.base import BaseRepository
 
 
@@ -66,3 +67,42 @@ class PermissionRepository(BaseRepository[Permission]):
             select(Permission).where(Permission.resource == resource, Permission.action == action)
         )
         return result.scalar_one_or_none()
+
+
+class RefreshTokenRepository(BaseRepository[RefreshTokenRecord]):
+    def __init__(self, session: AsyncSession):
+        super().__init__(RefreshTokenRecord, session)
+
+    async def get_by_token_id(self, token_id: str) -> RefreshTokenRecord | None:
+        result = await self.session.execute(
+            select(RefreshTokenRecord).where(RefreshTokenRecord.token_id == token_id)
+        )
+        return result.scalar_one_or_none()
+
+    async def consume(self, token_id: str, replacement_id: str) -> bool:
+        result = await self.session.execute(
+            update(RefreshTokenRecord)
+            .where(
+                RefreshTokenRecord.token_id == token_id,
+                RefreshTokenRecord.revoked_at.is_(None),
+                RefreshTokenRecord.expires_at > datetime.now(UTC),
+            )
+            .values(
+                revoked_at=datetime.now(UTC),
+                replaced_by_token_id=replacement_id,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        return result.rowcount == 1
+
+    async def revoke_family(self, family_id: str) -> int:
+        result = await self.session.execute(
+            update(RefreshTokenRecord)
+            .where(
+                RefreshTokenRecord.family_id == family_id,
+                RefreshTokenRecord.revoked_at.is_(None),
+            )
+            .values(revoked_at=datetime.now(UTC))
+            .execution_options(synchronize_session=False)
+        )
+        return result.rowcount or 0

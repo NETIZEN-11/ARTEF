@@ -1,6 +1,13 @@
+import csv
+import hashlib
+import io
+import json
+import math
+import random
 from datetime import datetime
+from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, File, Query, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,6 +19,7 @@ from app.core.logging import get_logger
 from app.core.security import TokenData
 from app.domain.enums import DatasetStatus as DatasetStatusEnum
 from app.models.dataset import Dataset, DatasetVersion
+from app.providers.storage import StorageProviderFactory
 from app.repositories.dataset import (
     DatasetRepository,
     DatasetSplitRepository,
@@ -24,7 +32,55 @@ logger = get_logger(__name__)
 router = APIRouter()
 
 MAX_UPLOAD_SIZE = 10 * 1024 * 1024  # 10MB
-ALLOWED_UPLOAD_TYPES = {"text/csv", "application/json", "application/octet-stream"}
+MAX_DATASET_RECORDS = 100_000
+ALLOWED_UPLOAD_TYPES = {
+    ".csv": {"text/csv", "application/csv", "application/octet-stream"},
+    ".json": {"application/json", "application/octet-stream"},
+}
+
+
+def _parse_dataset_records(file_format: str, content: bytes) -> list[dict[str, Any]]:
+    try:
+        if file_format == ".csv":
+            text = content.decode("utf-8-sig")
+            reader = csv.DictReader(io.StringIO(text, newline=""))
+            headers = reader.fieldnames or []
+            if not headers or any(not name for name in headers) or len(headers) != len(set(headers)):
+                raise ValidationError("CSV must contain unique, non-empty column headers")
+            records = []
+            for row in reader:
+                if None in row:
+                    raise ValidationError("CSV rows must not contain more columns than the header")
+                records.append(row)
+        elif file_format == ".json":
+            payload = json.loads(content)
+            records = payload.get("records") if isinstance(payload, dict) else payload
+            if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
+                raise ValidationError("JSON dataset must be an array of objects or an object with a records array")
+        else:
+            raise ValidationError("Only CSV and JSON dataset files are supported")
+    except (UnicodeDecodeError, json.JSONDecodeError, csv.Error) as error:
+        raise ValidationError(f"Dataset file is not valid {file_format[1:].upper()}") from error
+
+    if not records:
+        raise ValidationError("Dataset must contain at least one record")
+    if len(records) > MAX_DATASET_RECORDS:
+        raise ValidationError(f"Dataset exceeds the {MAX_DATASET_RECORDS}-record limit")
+    return records
+
+
+def _validate_split_ratios(split_ratios: dict[str, float]) -> dict[str, float]:
+    if set(split_ratios) != {"train", "val", "test"}:
+        raise ValidationError("Split ratios must define exactly train, val, and test")
+    if any(
+        isinstance(ratio, bool) or not isinstance(ratio, (int, float))
+        or not math.isfinite(ratio) or ratio < 0
+        for ratio in split_ratios.values()
+    ):
+        raise ValidationError("Split ratios must be finite non-negative numbers")
+    if not math.isclose(sum(split_ratios.values()), 1.0, rel_tol=0.0, abs_tol=1e-8):
+        raise ValidationError("Split ratios must sum to 1.0")
+    return split_ratios
 
 
 @router.post("/", status_code=201)
@@ -232,6 +288,9 @@ async def list_dataset_splits(
     current_user: TokenData = Depends(require_role(["admin", "safety_engineer", "ml_engineer", "qa_engineer", "viewer"])),
 ):
     """List splits for a dataset version."""
+    version = await DatasetVersionRepository(session).get(version_id)
+    if not version or version.dataset_id != dataset_id:
+        raise NotFoundError("DatasetVersion", str(version_id))
     split_repo = DatasetSplitRepository(session)
     splits = await split_repo.list_by_version(version_id)
     return [
@@ -256,6 +315,9 @@ async def get_dataset_split(
     """Get a specific split."""
     if len(split_name) > 100:
         raise ValidationError("Invalid split name")
+    version = await DatasetVersionRepository(session).get(version_id)
+    if not version or version.dataset_id != dataset_id:
+        raise NotFoundError("DatasetVersion", str(version_id))
     split_repo = DatasetSplitRepository(session)
     split = await split_repo.get_by_version_and_name(version_id, split_name)
     if not split:
@@ -288,12 +350,66 @@ async def upload_dataset_file(
     content = await file.read()
     if len(content) > MAX_UPLOAD_SIZE:
         raise ValidationError(f"File too large (max {MAX_UPLOAD_SIZE} bytes)")
-    dataset.total_records = 0
+    filename = file.filename or ""
+    file_format = Path(filename).suffix.lower()
+    content_type = (file.content_type or "application/octet-stream").split(";", 1)[0].strip().lower()
+    if file_format not in ALLOWED_UPLOAD_TYPES:
+        raise ValidationError("Unsupported file type; upload a CSV or JSON file")
+    if content_type not in ALLOWED_UPLOAD_TYPES[file_format]:
+        raise ValidationError("File extension and content type do not match")
+    records = _parse_dataset_records(file_format, content)
+
+    version_repo = DatasetVersionRepository(session)
+    version_number = await version_repo.get_next_version_number(dataset_id)
+    storage_key = f"datasets/{dataset_id}/versions/{version_number}/{uuid4().hex}{file_format}"
+    storage = StorageProviderFactory.create_provider(settings.STORAGE_BACKEND)
+    await storage.upload(storage_key, content, content_type)
+
+    checksum = hashlib.sha256(content).hexdigest()
+    dataset.source_config = {
+        "storage_key": storage_key,
+        "filename": Path(filename.replace("\\", "/")).name,
+        "content_type": content_type,
+        "file_format": file_format,
+    }
+    dataset.total_records = len(records)
     dataset.total_size_bytes = len(content)
+    dataset.checksum = checksum
+    dataset.current_version = version_number
     dataset.updated_at = datetime.utcnow()
+    version = DatasetVersion(
+        dataset_id=dataset_id,
+        version=version_number,
+        snapshot={
+            "name": dataset.name,
+            "description": dataset.description,
+            "source_type": dataset.source_type,
+            "source_config": dataset.source_config,
+            "schema": dataset.schema,
+            "split_config": dataset.split_config,
+        },
+        total_records=len(records),
+        checksum=checksum,
+    )
+    await version_repo.create(version)
     await session.flush()
-    logger.info("dataset_uploaded", dataset_id=str(dataset_id), size=len(content), user=current_user.username)
-    return {"message": "File uploaded successfully", "dataset_id": str(dataset_id), "size_bytes": len(content)}
+    logger.info(
+        "dataset_uploaded",
+        dataset_id=str(dataset_id),
+        version=version_number,
+        records=len(records),
+        size=len(content),
+        user=current_user.username,
+    )
+    return {
+        "message": "File uploaded successfully",
+        "dataset_id": str(dataset_id),
+        "version_id": str(version.id),
+        "version": version_number,
+        "record_count": len(records),
+        "size_bytes": len(content),
+        "checksum": checksum,
+    }
 
 
 @router.post("/{dataset_id}/split")
@@ -306,16 +422,60 @@ async def split_dataset(
     current_user: TokenData = Depends(require_role(["admin", "safety_engineer", "ml_engineer"])),
 ):
     """Split dataset into train/val/test splits."""
-    if split_ratios:
-        total = sum(split_ratios.values())
-        if abs(total - 1.0) > 0.01:
-            raise ValidationError("Split ratios must sum to 1.0")
+    dataset = await DatasetRepository(session).get(dataset_id)
+    if not dataset:
+        raise NotFoundError("Dataset", str(dataset_id))
+    version = await DatasetVersionRepository(session).get(version_id)
+    if not version or version.dataset_id != dataset_id:
+        raise NotFoundError("DatasetVersion", str(version_id))
+    ratios = _validate_split_ratios(
+        split_ratios or version.snapshot.get("split_config") or {"train": 0.7, "val": 0.15, "test": 0.15}
+    )
+    source_config = version.snapshot.get("source_config") or {}
+    storage_key = source_config.get("storage_key")
+    file_format = source_config.get("file_format")
+    if not storage_key or file_format not in ALLOWED_UPLOAD_TYPES:
+        raise ValidationError("Dataset version does not reference an uploaded CSV or JSON file")
+
+    storage = StorageProviderFactory.create_provider(settings.STORAGE_BACKEND)
+    content = await storage.download(storage_key)
+    records = _parse_dataset_records(file_format, content)
+    indices = list(range(len(records)))
+    random.Random(seed).shuffle(indices)
+    train_count = int(len(indices) * ratios["train"])
+    val_count = int(len(indices) * ratios["val"])
+    index_groups = {
+        "train": indices[:train_count],
+        "val": indices[train_count : train_count + val_count],
+        "test": indices[train_count + val_count :],
+    }
+    split_repo = DatasetSplitRepository(session)
+    existing_splits = {split.split_name: split for split in await split_repo.list_by_version(version_id)}
+    for split_name, record_indices in index_groups.items():
+        split = existing_splits.get(split_name)
+        if split is None:
+            split = split_repo.model(
+                dataset_version_id=version_id,
+                split_name=split_name,
+                record_indices=record_indices,
+                records=[records[index] for index in record_indices],
+            )
+            await split_repo.create(split)
+        else:
+            split.record_indices = record_indices
+            split.records = [records[index] for index in record_indices]
+
+    version.split_sizes = {name: len(group) for name, group in index_groups.items()}
+    dataset.split_seed = seed
+    dataset.split_config = ratios
+    await session.flush()
     return {
-        "message": "Dataset split initiated",
+        "message": "Dataset split created",
         "dataset_id": str(dataset_id),
         "version_id": str(version_id),
-        "split_ratios": split_ratios or {"train": 0.7, "val": 0.15, "test": 0.15},
+        "split_ratios": ratios,
         "seed": seed,
+        "split_sizes": {name: len(group) for name, group in index_groups.items()},
     }
 
 

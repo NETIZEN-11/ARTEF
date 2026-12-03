@@ -1,12 +1,15 @@
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.middleware.base import BaseHTTPMiddleware
 
 import app.core.sqlite_compat
+from app.api.deps import get_db
 from app.api.v1.router import api_router
 from app.core.config import get_settings
 from app.core.database import close_db, init_db
@@ -14,7 +17,8 @@ from app.core.exceptions import RedTeamException, to_http_exception
 from app.core.logging import get_logger, setup_logging
 from app.core.rate_limit import rate_limit_dependency
 from app.core.security import TokenData, require_role
-from app.monitoring import security_metrics
+from app.monitoring import security_metrics, security_monitor
+from app.models.security_event import SecurityEvent
 from app.providers.llm import LLMProviderFactory
 
 settings = get_settings()
@@ -123,18 +127,52 @@ app.include_router(api_router, prefix=settings.API_V1_PREFIX, dependencies=[Depe
 
 @app.get("/api/v1/monitoring/dashboard")
 async def monitoring_dashboard(
+    db: AsyncSession = Depends(get_db),
     current_user: TokenData = Depends(require_role(["admin", "safety_engineer", "viewer"])),
 ):
-    return security_metrics.get_security_dashboard()
+    await security_monitor.monitor(db)
+    events = await db.execute(
+        select(SecurityEvent).order_by(SecurityEvent.created_at.desc()).limit(10)
+    )
+    count = await db.scalar(select(func.count()).select_from(SecurityEvent))
+    result = security_metrics.get_security_dashboard()
+    result["total_alerts"] = count or 0
+    result["recent_alerts"] = [
+        {
+            "id": event.id,
+            "type": event.event_type,
+            "severity": event.severity,
+            "source": event.source,
+            "details": event.details,
+            "timestamp": event.created_at.isoformat(),
+        }
+        for event in events.scalars()
+    ]
+    return result
 
 
 @app.get("/api/v1/monitoring/alerts")
 async def monitoring_alerts(
     severity: str | None = None,
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
     current_user: TokenData = Depends(require_role(["admin", "safety_engineer", "viewer"])),
 ):
-    return security_metrics.get_alerts(severity=severity, limit=limit)
+    stmt = select(SecurityEvent).order_by(SecurityEvent.created_at.desc()).limit(limit)
+    if severity:
+        stmt = stmt.where(SecurityEvent.severity == severity)
+    events = await db.execute(stmt)
+    return [
+        {
+            "id": event.id,
+            "type": event.event_type,
+            "severity": event.severity,
+            "source": event.source,
+            "details": event.details,
+            "timestamp": event.created_at.isoformat(),
+        }
+        for event in events.scalars()
+    ]
 
 
 class ClientErrorReport(BaseModel):
@@ -148,7 +186,10 @@ class ClientErrorReport(BaseModel):
 
 
 @app.post("/api/v1/monitoring/client-errors", status_code=202)
-async def report_client_error(report: ClientErrorReport):
+async def report_client_error(
+    report: ClientErrorReport,
+    db: AsyncSession = Depends(get_db),
+):
     """Accept a client-side error report.
 
     The endpoint is intentionally unauthenticated so that the browser can
@@ -162,6 +203,19 @@ async def report_client_error(report: ClientErrorReport):
         source=report.source,
         stack=report.stack,
     )
+    db.add(
+        SecurityEvent(
+            event_type="client_error",
+            severity="medium",
+            source=alert["source"] or None,
+            details={
+                "error_type": alert["error_type"],
+                "message": alert["message"],
+                "stack": alert["stack"],
+            },
+        )
+    )
+    await db.flush()
     return {"recorded": True, "alert_id": alert["id"]}
 
 

@@ -56,6 +56,9 @@ class Baseline(Base):
     approved_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+    signature: Mapped[str | None] = mapped_column(Text, nullable=True)
+    signature_algorithm: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    signature_key_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False

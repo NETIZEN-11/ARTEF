@@ -1,3 +1,8 @@
+import json
+from uuid import uuid4
+
+import pytest
+
 from app.core.config import Settings
 
 
@@ -55,8 +60,12 @@ def test_settings_allowed_hosts_parsing():
     assert "internal.example.com" in settings.allowed_hosts_list
 
 
-def test_settings_is_production():
+def test_settings_is_production(tmp_path):
     """Test environment detection with a production-valid configuration."""
+    private_key = tmp_path / "baseline-private.pem"
+    public_key = tmp_path / "baseline-public.pem"
+    private_key.write_text("test", encoding="utf-8")
+    public_key.write_text("test", encoding="utf-8")
     settings = Settings(
         SECRET_KEY="a" * 32,
         DATABASE_URL="postgresql+asyncpg://test:test@localhost/test",
@@ -66,8 +75,13 @@ def test_settings_is_production():
         S3_ACCESS_KEY="test_key",
         S3_SECRET_KEY="test_secret",
         ENVIRONMENT="production",
+        DEBUG=False,
         CORS_ORIGINS="https://artef.example.com",
         EVAL_MODE="provider",
+        REDIS_PASSWORD="test-redis-password",
+        TARGET_AGENT_ALLOWED_HOSTS="agent.example.com",
+        BASELINE_SIGNING_PRIVATE_KEY_PATH=str(private_key),
+        BASELINE_SIGNING_PUBLIC_KEY_PATH=str(public_key),
         DEV_MOCK_JUDGE=False,
         DEV_MOCK_TARGET_AGENT=False,
     )
@@ -89,8 +103,11 @@ def test_production_rejects_wildcard_cors():
             S3_ACCESS_KEY="test_key",
             S3_SECRET_KEY="test_secret",
             ENVIRONMENT="production",
+            DEBUG=False,
             CORS_ORIGINS="*",
             EVAL_MODE="provider",
+            REDIS_PASSWORD="test-redis-password",
+            TARGET_AGENT_ALLOWED_HOSTS="agent.example.com",
             DEV_MOCK_JUDGE=False,
             DEV_MOCK_TARGET_AGENT=False,
         )
@@ -110,8 +127,11 @@ def test_production_rejects_mock_judges():
             S3_ACCESS_KEY="test_key",
             S3_SECRET_KEY="test_secret",
             ENVIRONMENT="production",
+            DEBUG=False,
             CORS_ORIGINS="https://artef.example.com",
             EVAL_MODE="provider",
+            REDIS_PASSWORD="test-redis-password",
+            TARGET_AGENT_ALLOWED_HOSTS="agent.example.com",
             DEV_MOCK_JUDGE=True,
             DEV_MOCK_TARGET_AGENT=False,
         )
@@ -131,8 +151,29 @@ def test_production_rejects_local_eval_mode():
             S3_ACCESS_KEY="test_key",
             S3_SECRET_KEY="test_secret",
             ENVIRONMENT="production",
+            DEBUG=False,
             CORS_ORIGINS="https://artef.example.com",
             EVAL_MODE="local",
+            REDIS_PASSWORD="test-redis-password",
+            TARGET_AGENT_ALLOWED_HOSTS="agent.example.com",
+            DEV_MOCK_JUDGE=False,
+            DEV_MOCK_TARGET_AGENT=False,
+        )
+
+
+def test_production_rejects_debug_mode():
+    """Production must not start with the framework debug setting enabled."""
+    import pytest
+
+    with pytest.raises(ValueError, match="DEBUG"):
+        Settings(
+            SECRET_KEY="a" * 32,
+            ENVIRONMENT="production",
+            DEBUG=True,
+            CORS_ORIGINS="https://artef.example.com",
+            EVAL_MODE="provider",
+            REDIS_PASSWORD="test-redis-password",
+            TARGET_AGENT_ALLOWED_HOSTS="agent.example.com",
             DEV_MOCK_JUDGE=False,
             DEV_MOCK_TARGET_AGENT=False,
         )
@@ -151,3 +192,45 @@ def test_trusted_proxy_ips_are_configurable():
         TRUSTED_PROXY_IPS="10.0.0.1, 10.0.0.2",
     )
     assert settings.TRUSTED_PROXY_IPS == "10.0.0.1, 10.0.0.2"
+
+
+def test_github_webhook_run_mappings_validate_and_normalize_repositories():
+    suite_id = uuid4()
+    agent_id = uuid4()
+    settings = Settings(
+        SECRET_KEY="a" * 32,
+        GITHUB_WEBHOOK_RUN_MAPPINGS=json.dumps(
+            {
+                "Org/Repository": {
+                    "suite_id": str(suite_id),
+                    "target_agent_id": str(agent_id),
+                }
+            }
+        ),
+    )
+
+    mapping = settings.github_webhook_run_mappings["org/repository"]
+    assert mapping.suite_id == suite_id
+    assert mapping.target_agent_id == agent_id
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("COST_PER_RUN_LIMIT_USD", 0),
+        ("COST_DAILY_LIMIT_USD", -1),
+        ("TOKEN_PER_RUN_LIMIT", 0),
+        ("TOKEN_DAILY_LIMIT", -1),
+    ],
+)
+def test_usage_limits_must_be_positive(field, value):
+    with pytest.raises(ValueError, match=field):
+        Settings(SECRET_KEY="a" * 32, **{field: value})
+
+
+def test_github_webhook_run_mappings_reject_invalid_ids():
+    with pytest.raises(ValueError, match="UUID"):
+        Settings(
+            SECRET_KEY="a" * 32,
+            GITHUB_WEBHOOK_RUN_MAPPINGS='{"org/repository":{"suite_id":"bad","target_agent_id":"bad"}}',
+        )

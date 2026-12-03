@@ -1,5 +1,6 @@
 allowBuilds:
   unrs-resolver: true
+
 minimumReleaseAgeExclude:
   - '@typescript-eslint/eslint-plugin@8.69.0'
   - '@typescript-eslint/parser@8.69.0'
@@ -11,3 +12,22 @@ minimumReleaseAgeExclude:
   - '@typescript-eslint/typescript-estree@8.69.0'
   - '@typescript-eslint/utils@8.69.0'
   - '@typescript-eslint/visitor-keys@8.69.0'
+  - postcss@8.5.10
+  - postcss@8.5.12
+  - postcss@8.5.23
+  - postcss@8.5.18
+  - zod@4.6.6
+  - postcss-selector-parser@6.1.5
+  - follow-redirects@1.16.2
+  - minimatch@11.0.1
+  - cross-spawn@7.1.0
+  - ws@8.23.0
+  - minimatch@11.0.8
+
+overrides:
+  minimatch@>=7.0.0 <11.0.1: '>=11.0.1'
+  minimatch@>=7.4.0 <=11.0.7: '>=11.0.8'
+  postcss@<8.5.10: '>=8.5.10'
+  postcss@<=8.5.11: '>=8.5.12'
+  postcss@<=8.5.17: '>=8.5.18'
+  postcss@<=8.5.22: '>=8.5.23'

@@ -20,7 +20,7 @@ from app.models.run import Execution, Run
 from app.models.target_agent import TargetAgent
 from app.models.test_suite import TestCase
 from app.providers.llm import LLMProviderFactory
-from app.providers.target_agent import validate_target_url
+from app.providers.target_agent import pin_target_url, validate_target_url
 from app.repositories.agents import TargetAgentRepository
 from app.repositories.runs import ExecutionRepository, ResultRepository, RunRepository
 from app.repositories.suites import TestCaseRepository
@@ -256,27 +256,19 @@ class ExecutionService:
     ) -> dict[str, Any]:
         from app.providers.target_agent import get_mock_rules_response
 
-        is_mock_agent = (
-            (agent.endpoint_url or "").startswith("mock://")
-            or "9005" in (agent.endpoint_url or "")
-            or "9006" in (agent.endpoint_url or "")
-            or "mock target agent" in agent.name.lower()
-        ) and (
-            "offline" not in agent.name.lower()
-            and "unreachable" not in agent.name.lower()
-            and "offline" not in (agent.endpoint_url or "").lower()
-            and "unreachable" not in (agent.endpoint_url or "").lower()
-        )
-        mode = "vulnerable" if ("vulnerable" in agent.name.lower() or "v2" in agent.name.lower() or "9006" in (agent.endpoint_url or "")) else "safe"
+        is_mock_agent = (agent.endpoint_url or "").startswith("mock://")
+        if is_mock_agent:
+            if not settings.DEV_MOCK_TARGET_AGENT or settings.is_production:
+                raise TargetAgentUnavailableError("Mock target agents are disabled")
+            mode = "vulnerable" if "vulnerable" in agent.name.lower() else "safe"
+            reply = get_mock_rules_response(mode, test_case.input)
+            return {"response": reply, "mode": mode, "backend": "mock"}
 
         # SSRF guard (scheme, allowed hosts, private IPs per settings). A rejected URL fails
         # the execution, which scores INCONCLUSIVE.
         try:
             validate_target_url(agent.endpoint_url)
         except ValueError as e:
-            if is_mock_agent:
-                reply = get_mock_rules_response(mode, test_case.input)
-                return {"response": reply, "mode": mode, "backend": "mock"}
             raise TargetAgentUnavailableError(f"{agent.endpoint_url} (blocked: {e})") from e
 
         timeout = httpx.Timeout(agent.timeout_seconds, connect=5.0)
@@ -297,18 +289,26 @@ class ExecutionService:
             execution.target_request = request_body
             await self.execution_repo.session.flush()
 
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
             try:
+                pinned_url, authority, sni_hostname = pin_target_url(agent.endpoint_url)
+                headers["Host"] = authority
                 response = await client.post(
-                    agent.endpoint_url,
+                    pinned_url,
                     json=request_body,
                     headers=headers,
+                    extensions={"sni_hostname": sni_hostname} if sni_hostname else {},
                 )
                 response.raise_for_status()
+            except ValueError as e:
+                raise TargetAgentUnavailableError(
+                    f"{agent.endpoint_url} (blocked: {e})"
+                ) from e
             except (httpx.ConnectError, httpx.TimeoutException) as e:
-                if is_mock_agent and ("9005" in (agent.endpoint_url or "") or "9006" in (agent.endpoint_url or "")):
-                    reply = get_mock_rules_response(mode, test_case.input)
-                    return {"response": reply, "mode": mode, "backend": "mock"}
                 if isinstance(e, httpx.TimeoutException):
                     raise TargetAgentTimeoutError(agent.endpoint_url, agent.timeout_seconds) from e
                 raise TargetAgentError(f"Request failed: {e}") from e

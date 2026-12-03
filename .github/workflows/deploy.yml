@@ -1,41 +1,45 @@
-name: Deploy to Production
+name: Deploy to Staging
 
 on:
   workflow_dispatch:
     inputs:
-      environment:
-        description: "Target environment"
-        required: true
-        default: "staging"
-        type: choice
-        options: [staging, production]
       version:
-        description: "Version tag to deploy"
+        description: "Image tag to build and deploy"
         required: true
         type: string
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
-  DEPLOY_IMAGE_TAG: ${{ github.event.inputs.version || github.sha }}
+
+permissions:
+  contents: read
 
 jobs:
   validate-inputs:
-    name: Validate deployment inputs
+    name: Validate image tag
     runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.validate.outputs.image_tag }}
     steps:
-      - name: Confirm required deployment config exists
+      - name: Validate tag format
+        id: validate
         shell: bash
+        env:
+          IMAGE_TAG_INPUT: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          test -n "${{ github.event.inputs.environment }}" || { echo "Missing environment input"; exit 1; }
-          test -n "${{ github.event.inputs.version }}" || { echo "Missing version input"; exit 1; }
-          echo "Deploying ${{ github.event.inputs.environment }} @ ${{ github.event.inputs.version }}"
+          if [[ ! "$IMAGE_TAG_INPUT" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "Version must be a Docker-safe tag (1-128 characters)." >&2
+            exit 1
+          fi
+          echo "image_tag=$IMAGE_TAG_INPUT" >> "$GITHUB_OUTPUT"
 
   build-and-push:
     name: Build and Push Images
     needs: validate-inputs
     runs-on: ubuntu-latest
+    env:
+      DEPLOY_IMAGE_TAG: ${{ needs.validate-inputs.outputs.image_tag }}
     permissions:
       contents: read
       packages: write
@@ -44,6 +48,11 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+
+      - name: Normalize image repository
+        id: normalize
+        shell: bash
+        run: echo "image_name=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to Container Registry
         uses: docker/login-action@v3
@@ -56,9 +65,9 @@ jobs:
         id: meta-backend
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-backend
+          images: ${{ env.REGISTRY }}/${{ steps.normalize.outputs.image_name }}-backend
           tags: |
-            type=raw,value=${{ github.event.inputs.version }}
+            type=raw,value=${{ env.DEPLOY_IMAGE_TAG }}
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push Backend
@@ -80,9 +89,9 @@ jobs:
         id: meta-frontend
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-frontend
+          images: ${{ env.REGISTRY }}/${{ steps.normalize.outputs.image_name }}-frontend
           tags: |
-            type=raw,value=${{ github.event.inputs.version }}
+            type=raw,value=${{ env.DEPLOY_IMAGE_TAG }}
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push Frontend
@@ -100,9 +109,9 @@ jobs:
         id: meta-worker
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker
+          images: ${{ env.REGISTRY }}/${{ steps.normalize.outputs.image_name }}-worker
           tags: |
-            type=raw,value=${{ github.event.inputs.version }}
+            type=raw,value=${{ env.DEPLOY_IMAGE_TAG }}
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push Worker
@@ -122,7 +131,8 @@ jobs:
         run: |
           set -euo pipefail
           docker run -d --rm --name artef-backend-smoke -p 8000:8000 \
-            -e SECRET_KEY=test-secret-key-1234567890 \
+            -e SECRET_KEY=test-secret-key-for-smoke-check-0123456789 \
+            -e ENVIRONMENT=development \
             -e DATABASE_URL=sqlite+aiosqlite:////tmp/artef-smoke.db \
             -e REDIS_URL=redis://host.docker.internal:6379/0 \
             -e CELERY_BROKER_URL=redis://host.docker.internal:6379/1 \
@@ -133,7 +143,7 @@ jobs:
             -e S3_ACCESS_KEY=test \
             -e S3_SECRET_KEY=test \
             -e S3_BUCKET=test-bucket \
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-backend:${{ github.event.inputs.version }}
+            ${{ env.REGISTRY }}/${{ steps.normalize.outputs.image_name }}-backend:${{ env.DEPLOY_IMAGE_TAG }}
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8000/api/v1/health; then
               echo ""
@@ -150,76 +160,66 @@ jobs:
 
   deploy-staging:
     name: Deploy to Staging
-    needs: build-and-push
-    if: github.event.inputs.environment == 'staging'
+    needs: [validate-inputs, build-and-push]
     runs-on: ubuntu-latest
     environment: staging
+    env:
+      DEPLOY_IMAGE_TAG: ${{ needs.validate-inputs.outputs.image_tag }}
+      STAGING_SSH_HOST: ${{ secrets.STAGING_SSH_HOST }}
+      STAGING_SSH_USER: ${{ secrets.STAGING_SSH_USER }}
+      STAGING_SSH_PRIVATE_KEY: ${{ secrets.STAGING_SSH_PRIVATE_KEY }}
+      STAGING_SSH_KNOWN_HOSTS: ${{ secrets.STAGING_SSH_KNOWN_HOSTS }}
+      STAGING_DEPLOY_PATH: ${{ vars.STAGING_DEPLOY_PATH }}
+      STAGING_BASE_URL: ${{ vars.STAGING_BASE_URL }}
     steps:
-      - name: Deploy to Staging
+      - uses: actions/checkout@v4
+
+      - name: Normalize image repository
+        shell: bash
+        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Deploy using Docker Compose over pinned SSH
         shell: bash
         run: |
           set -euo pipefail
-          echo "Deploying backend/frontend/worker image tags ${{ github.event.inputs.version }} to staging"
-          echo "kubectl set image deployment/backend backend=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-backend:${{ github.event.inputs.version }}"
-          echo "kubectl set image deployment/frontend frontend=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-frontend:${{ github.event.inputs.version }}"
-          echo "kubectl set image deployment/worker worker=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker:${{ github.event.inputs.version }}"
+          for name in STAGING_SSH_HOST STAGING_SSH_USER STAGING_SSH_PRIVATE_KEY STAGING_SSH_KNOWN_HOSTS STAGING_DEPLOY_PATH STAGING_BASE_URL; do
+            if [ -z "${!name}" ]; then
+              echo "Required staging configuration is missing: $name" >&2
+              exit 1
+            fi
+          done
+          if [[ ! "$STAGING_DEPLOY_PATH" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+            echo "STAGING_DEPLOY_PATH must be an absolute path without shell metacharacters." >&2
+            exit 1
+          fi
+          if [[ ! "$STAGING_BASE_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
+            echo "STAGING_BASE_URL must be an HTTPS origin." >&2
+            exit 1
+          fi
+
+          install -d -m 700 "$HOME/.ssh"
+          key_file="$HOME/.ssh/artef_staging_key"
+          known_hosts_file="$HOME/.ssh/artef_staging_known_hosts"
+          trap 'rm -f "$key_file" "$known_hosts_file"' EXIT
+          printf '%s\n' "$STAGING_SSH_PRIVATE_KEY" > "$key_file"
+          printf '%s\n' "$STAGING_SSH_KNOWN_HOSTS" > "$known_hosts_file"
+          chmod 600 "$key_file" "$known_hosts_file"
+
+          remote="$STAGING_SSH_USER@$STAGING_SSH_HOST"
+          scp -i "$key_file" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$known_hosts_file" \
+            docker-compose.prod.yml \
+            "$remote:$STAGING_DEPLOY_PATH/docker-compose.prod.yml.next"
+
+          remote_command="set -eu; cd '$STAGING_DEPLOY_PATH'; mv docker-compose.prod.yml.next docker-compose.prod.yml; IMAGE_REGISTRY='$REGISTRY' IMAGE_NAME='$IMAGE_NAME' IMAGE_TAG='$DEPLOY_IMAGE_TAG' docker compose --env-file .env -f docker-compose.prod.yml pull backend worker frontend; IMAGE_REGISTRY='$REGISTRY' IMAGE_NAME='$IMAGE_NAME' IMAGE_TAG='$DEPLOY_IMAGE_TAG' docker compose --env-file .env -f docker-compose.prod.yml run --rm backend alembic upgrade head; IMAGE_REGISTRY='$REGISTRY' IMAGE_NAME='$IMAGE_NAME' IMAGE_TAG='$DEPLOY_IMAGE_TAG' docker compose --env-file .env -f docker-compose.prod.yml up -d --no-build --remove-orphans backend worker frontend; docker compose --env-file .env -f docker-compose.prod.yml ps"
+          ssh -i "$key_file" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$known_hosts_file" "$remote" "$remote_command"
 
       - name: Run staging smoke tests
         shell: bash
         run: |
           set -euo pipefail
-          STAGING_BASE_URL="${{ vars.STAGING_BASE_URL }}"
-          if [ -z "$STAGING_BASE_URL" ]; then
-            echo "STAGING_BASE_URL is not configured; skipping smoke test."
-            exit 0
-          fi
-          curl -fsS "$STAGING_BASE_URL/api/v1/health"
-
-  deploy-production:
-    name: Deploy to Production
-    needs: build-and-push
-    if: github.event.inputs.environment == 'production'
-    runs-on: ubuntu-latest
-    environment: production
-    steps:
-      - name: Deploy to Production (Canary)
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "Deploying to production with canary strategy..."
-          echo "kubectl set image deployment/backend backend=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-backend:${{ github.event.inputs.version }}"
-          echo "kubectl set image deployment/frontend frontend=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-frontend:${{ github.event.inputs.version }}"
-          echo "kubectl set image deployment/worker worker=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker:${{ github.event.inputs.version }}"
-
-      - name: Run production smoke tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          PRODUCTION_BASE_URL="${{ vars.PRODUCTION_BASE_URL }}"
-          if [ -z "$PRODUCTION_BASE_URL" ]; then
-            echo "PRODUCTION_BASE_URL is not configured; skipping smoke test."
-            exit 0
-          fi
-          curl -fsS "$PRODUCTION_BASE_URL/api/v1/health"
-          curl -fsS "$PRODUCTION_BASE_URL/"
-
-      - name: Promote canary or rollback
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "Promoting canary to 100% or rolling back based on metrics"
-          echo "Monitor error rate, latency, and business metrics before full promotion."
-
-  notify:
-    name: Notify Deployment Status
-    needs: [deploy-staging, deploy-production]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: Send notification
-        shell: bash
-        run: |
-          set -euo pipefail
-          STATUS="${{ needs.deploy-staging.result }}${needs.deploy-production.result}"
-          echo "Deployment completed with status: $STATUS"
-          echo "Ready for Slack/email notification integration."
+          curl --fail --silent --show-error --retry 12 --retry-delay 5 \
+            --retry-connrefused "$STAGING_BASE_URL/api/v1/health"
+          curl --fail --silent --show-error --retry 12 --retry-delay 5 \
+            --retry-connrefused "$STAGING_BASE_URL/"

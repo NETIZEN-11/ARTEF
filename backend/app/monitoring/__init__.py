@@ -1,10 +1,17 @@
 import time
-from datetime import datetime, timedelta
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.config import get_settings
 from app.core.logging import get_logger
+from app.models.cost import CostEntryModel
+from app.models.security_event import SecurityEvent
 
 settings = get_settings()
 logger = get_logger(__name__)
@@ -141,26 +148,40 @@ class SecurityMetrics:
 security_metrics = SecurityMetrics()
 
 
+@dataclass(frozen=True)
+class UsageLimitAlert:
+    event_type: str
+    source: str
+    dedupe_key: str
+    observed: float | int
+    limit: float | int
+    unit: str
+    period: str
+
+
 class SecurityMonitor:
     """Continuous security monitoring for AI applications."""
 
     def __init__(self):
         self.metrics = security_metrics
         self._scan_interval = 300  # 5 minutes
-        self._last_scan = time.time()
+        self._last_scan = 0.0
 
-    async def monitor(self):
+    async def monitor(self, db: AsyncSession):
         """Run continuous monitoring checks."""
         current_time = time.time()
         if current_time - self._last_scan > self._scan_interval:
+            await self._run_checks(db)
             self._last_scan = current_time
-            await self._run_checks()
 
-    async def _run_checks(self):
+    async def check_usage(self, db: AsyncSession):
+        """Check usage after an evaluation finishes."""
+        await self._check_usage_limits(db)
+
+    async def _run_checks(self, db: AsyncSession):
         """Run all security checks."""
         self._check_anomalous_requests()
-        self._check_token_usage()
-        self._check_cost_anomalies()
+        await self._check_usage_limits(db)
 
     def _check_anomalous_requests(self):
         """Check for anomalous request patterns."""
@@ -168,11 +189,130 @@ class SecurityMonitor:
         if auth_failures.get("count", 0) > 10:
             logger.warning("anomalous_requests", type="auth_brute_force", count=auth_failures["count"])
 
-    def _check_token_usage(self):
-        """Check for abnormal token usage patterns."""
+    async def _check_usage_limits(self, db: AsyncSession):
+        settings = get_settings()
+        now = datetime.now(UTC)
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        month_start = now - timedelta(days=30)
 
-    def _check_cost_anomalies(self):
-        """Check for cost anomalies."""
+        run_rows = await db.execute(
+            select(
+                CostEntryModel.run_id,
+                func.coalesce(func.sum(CostEntryModel.cost_usd), 0.0),
+                func.coalesce(func.sum(CostEntryModel.total_tokens), 0),
+            )
+            .where(
+                CostEntryModel.run_id.is_not(None),
+                CostEntryModel.created_at >= month_start,
+            )
+            .group_by(CostEntryModel.run_id)
+        )
+        for run_id, cost_usd, total_tokens in run_rows:
+            if cost_usd > settings.COST_PER_RUN_LIMIT_USD:
+                await self._persist_usage_alert(
+                    db,
+                    UsageLimitAlert(
+                        event_type="run_cost_limit_exceeded",
+                        source=str(run_id),
+                        dedupe_key=f"cost:run:{run_id}",
+                        observed=float(cost_usd),
+                        limit=float(settings.COST_PER_RUN_LIMIT_USD),
+                        unit="USD",
+                        period="run",
+                    ),
+                )
+            if total_tokens > settings.TOKEN_PER_RUN_LIMIT:
+                await self._persist_usage_alert(
+                    db,
+                    UsageLimitAlert(
+                        event_type="run_token_limit_exceeded",
+                        source=str(run_id),
+                        dedupe_key=f"tokens:run:{run_id}",
+                        observed=int(total_tokens),
+                        limit=settings.TOKEN_PER_RUN_LIMIT,
+                        unit="tokens",
+                        period="run",
+                    ),
+                )
+
+        daily_row = await db.execute(
+            select(
+                func.coalesce(func.sum(CostEntryModel.cost_usd), 0.0),
+                func.coalesce(func.sum(CostEntryModel.total_tokens), 0),
+            ).where(CostEntryModel.created_at >= day_start)
+        )
+        daily_cost, daily_tokens = daily_row.one()
+        period = day_start.date().isoformat()
+        if daily_cost > settings.COST_DAILY_LIMIT_USD:
+            await self._persist_usage_alert(
+                db,
+                UsageLimitAlert(
+                    event_type="daily_cost_limit_exceeded",
+                    source=period,
+                    dedupe_key=f"cost:daily:{period}",
+                    observed=float(daily_cost),
+                    limit=float(settings.COST_DAILY_LIMIT_USD),
+                    unit="USD",
+                    period=period,
+                ),
+            )
+        if daily_tokens > settings.TOKEN_DAILY_LIMIT:
+            await self._persist_usage_alert(
+                db,
+                UsageLimitAlert(
+                    event_type="daily_token_limit_exceeded",
+                    source=period,
+                    dedupe_key=f"tokens:daily:{period}",
+                    observed=int(daily_tokens),
+                    limit=settings.TOKEN_DAILY_LIMIT,
+                    unit="tokens",
+                    period=period,
+                ),
+            )
+
+    async def _persist_usage_alert(self, db: AsyncSession, alert: UsageLimitAlert):
+        existing = await db.scalar(
+            select(SecurityEvent.id).where(SecurityEvent.dedupe_key == alert.dedupe_key)
+        )
+        if existing is not None:
+            return
+
+        event = SecurityEvent(
+            event_type=alert.event_type,
+            severity="critical" if alert.observed >= alert.limit * 2 else "high",
+            source=alert.source,
+            dedupe_key=alert.dedupe_key,
+            details={
+                "observed": alert.observed,
+                "limit": alert.limit,
+                "unit": alert.unit,
+                "period": alert.period,
+            },
+        )
+        try:
+            async with db.begin_nested():
+                db.add(event)
+                await db.flush()
+        except IntegrityError:
+            duplicate = await db.scalar(
+                select(SecurityEvent.id).where(SecurityEvent.dedupe_key == alert.dedupe_key)
+            )
+            if duplicate is None:
+                raise
+            logger.info(
+                "security_usage_alert_already_recorded",
+                dedupe_key=alert.dedupe_key,
+            )
+            return
+
+        logger.warning(
+            "security_usage_limit_exceeded",
+            event_type=alert.event_type,
+            source=alert.source,
+            observed=alert.observed,
+            limit=alert.limit,
+            unit=alert.unit,
+        )
 
 
 security_monitor = SecurityMonitor()

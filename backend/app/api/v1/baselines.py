@@ -18,6 +18,7 @@ from app.domain.enums import RunStatus, Verdict
 from app.repositories.runs import ResultRepository, RunRepository
 from app.services.audit import record_audit
 from app.models.baseline import Baseline, BaselineItem
+from app.security.baseline_signing import sign_baseline, verify_baseline_signature
 from app.repositories.baselines import BaselineItemRepository, BaselineRepository
 
 router = APIRouter()
@@ -43,6 +44,9 @@ class BaselineResponse(BaseModel):
     prompt_versions: dict = {}
     approved_by: UUID | None = None
     approved_at: datetime | str | None = None
+    signature: str | None = None
+    signature_algorithm: str | None = None
+    signature_key_id: str | None = None
     is_active: bool = False
     created_at: datetime | str
 
@@ -119,16 +123,22 @@ async def create_baseline(
 
     # Query results explicitly: run.results is a lazy relationship (unusable in async code).
     results = await result_repo.list_by_run(run.id)
+    created_items = []
     for result in results:
-        await baseline_item_repo.create(
-            BaselineItem(
-                baseline_id=new_baseline.id,
-                test_case_id=result.test_case_id,
-                verdict=result.verdict,
-                confidence=result.confidence,
-                evidence=result.evidence,
-            )
+        item = BaselineItem(
+            baseline_id=new_baseline.id,
+            test_case_id=result.test_case_id,
+            verdict=result.verdict,
+            confidence=result.confidence,
+            evidence=result.evidence,
         )
+        await baseline_item_repo.create(item)
+        created_items.append(item)
+    signature_data = sign_baseline(new_baseline, created_items)
+    if signature_data:
+        for field, value in signature_data.items():
+            setattr(new_baseline, field, value)
+        await baseline_repo.session.flush()
     await record_audit(
         baseline_repo.session,
         current_user.sub,
@@ -169,6 +179,26 @@ async def get_baseline(
     return BaselineResponse.model_validate(baseline)
 
 
+@router.get("/{baseline_id}/signature")
+async def verify_baseline(
+    baseline_id: UUID,
+    baseline_repo: BaselineRepository = Depends(get_baseline_repo),
+    baseline_item_repo: BaselineItemRepository = Depends(get_baseline_item_repo),
+    current_user: TokenData = Depends(
+        require_role(["admin", "safety_engineer", "ml_engineer", "qa_engineer", "viewer"])
+    ),
+):
+    baseline = await baseline_repo.get(baseline_id)
+    if not baseline:
+        raise NotFoundError("Baseline", str(baseline_id))
+    items = await baseline_item_repo.list_by_baseline(baseline_id)
+    return {
+        "verified": verify_baseline_signature(baseline, items),
+        "algorithm": baseline.signature_algorithm,
+        "key_id": baseline.signature_key_id,
+    }
+
+
 @router.get("/{baseline_id}/items", response_model=list[BaselineItemResponse])
 async def list_baseline_items(
     baseline_id: UUID,
@@ -185,6 +215,7 @@ async def list_baseline_items(
 async def approve_baseline(
     baseline_id: UUID,
     baseline_repo: BaselineRepository = Depends(get_baseline_repo),
+    baseline_item_repo: BaselineItemRepository = Depends(get_baseline_item_repo),
     current_user: TokenData = Depends(require_role(["admin"])),
 ):
     baseline = await baseline_repo.get(baseline_id)
@@ -198,6 +229,13 @@ async def approve_baseline(
     baseline.is_active = True
     baseline.approved_by = UUID(current_user.sub)
     baseline.approved_at = datetime.utcnow()
+    signature_data = sign_baseline(
+        baseline,
+        await baseline_item_repo.list_by_baseline(baseline_id),
+    )
+    if signature_data:
+        for field, value in signature_data.items():
+            setattr(baseline, field, value)
     await baseline_repo.session.flush()
     await record_audit(
         baseline_repo.session, current_user.sub, "baseline.approve", "baseline", baseline.id

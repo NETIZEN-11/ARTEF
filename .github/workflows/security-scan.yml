@@ -1,8 +1,8 @@
 name: Security Scan
 
-# Bandit and the model-scanner tests are hard gates. Dependency audits, the secret scan and
-# the guardrail policy check are REPORTED (job stays green) until their baseline findings
-# are triaged; switch `continue-on-error` off for each once that is done.
+# Bandit, the frontend dependency audit, guardrail policy, and model-scanner tests are hard
+# gates. Python audit findings and Gitleaks remain report-only pending triage; Dependency
+# Review remains report-only until the repository dependency graph is verified as enabled.
 
 on:
   push:
@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   python-static-analysis:
@@ -37,14 +38,17 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install pip-audit
-      - name: Audit locked dependencies
+      - name: Audit production dependency lock
         continue-on-error: true
-        run: pip-audit -r requirements.lock --format json --output pip-audit.json --progress-spinner off
+        run: pip-audit -r requirements.lock --format json --output pip-audit-production.json --progress-spinner off
+      - name: Audit development dependency lock
+        continue-on-error: true
+        run: pip-audit -r requirements-dev.lock --format json --output pip-audit-development.json --progress-spinner off
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: pip-audit
-          path: pip-audit.json
+          path: pip-audit-*.json
 
   dependency-review:
     name: Dependency review (new dependencies in the PR)
@@ -61,7 +65,7 @@ jobs:
           fail-on-severity: high
 
   frontend-dependencies:
-    name: Frontend dependency audit (pnpm audit, report only)
+    name: Frontend dependency audit (pnpm audit)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -73,7 +77,6 @@ jobs:
           node-version: "20"
       - run: corepack enable && corepack prepare pnpm@10.18.0 --activate
       - name: Audit (high and critical)
-        continue-on-error: true
         run: pnpm audit --audit-level high
 
   secret-scan:
@@ -90,7 +93,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   guardrails:
-    name: Guardrail policy (report only)
+    name: Guardrail policy
     runs-on: ubuntu-latest
     env:
       SECRET_KEY: ci-only-secret-key-0123456789abcdefghijkl
@@ -109,7 +112,6 @@ jobs:
           pip install -r requirements-dev.lock
           pip install -e . --no-deps
       - name: The guardrail engine blocks the known attack patterns
-        continue-on-error: true
         working-directory: backend
         run: |
           python - <<'PY'

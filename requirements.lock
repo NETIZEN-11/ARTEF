@@ -64,7 +64,7 @@ build==1.6.1
     # via chromadb
 celery==5.6.3
     # via agent-redteam-framework (pyproject.toml)
-certifi==2026.7.22
+certifi==2026.11.20
     # via
     #   httpcore
     #   httpx
@@ -103,7 +103,7 @@ cryptography==50.0.2
     # via python-jose
 distro==1.9.0
     # via langsmith
-dnspython==2.9.0
+dnspython==2.9.2
     # via email-validator
 docstring-parser==0.18.0
     # via anthropic
@@ -115,7 +115,7 @@ email-validator==2.3.0
     # via agent-redteam-framework (pyproject.toml)
 fastapi==0.143.0
     # via agent-redteam-framework (pyproject.toml)
-filelock==4.1.0
+filelock==4.3.2
     # via huggingface-hub
 flatbuffers==25.12.19
     # via onnxruntime
@@ -239,13 +239,13 @@ numpy==2.4.6
     # via
     #   chromadb
     #   onnxruntime
-oauthlib==4.0.0
+oauthlib==4.0.1
     # via requests-oauthlib
 onnxruntime==1.31.0
     # via chromadb
 openai==3.28.0
     # via agent-redteam-framework (pyproject.toml)
-opentelemetry-api==1.45.1
+opentelemetry-api==1.45.3
     # via
     #   agent-redteam-framework (pyproject.toml)
     #   chromadb
@@ -279,36 +279,36 @@ opentelemetry-exporter-otlp-proto-grpc==1.45.1
     #   opentelemetry-exporter-otlp
 opentelemetry-exporter-otlp-proto-http==1.45.1
     # via opentelemetry-exporter-otlp
-opentelemetry-instrumentation==0.66b1
+opentelemetry-instrumentation==0.66b3
     # via
     #   opentelemetry-instrumentation-asgi
     #   opentelemetry-instrumentation-fastapi
     #   opentelemetry-instrumentation-httpx
     #   opentelemetry-instrumentation-redis
     #   opentelemetry-instrumentation-sqlalchemy
-opentelemetry-instrumentation-asgi==0.66b1
+opentelemetry-instrumentation-asgi==0.66b3
     # via opentelemetry-instrumentation-fastapi
-opentelemetry-instrumentation-fastapi==0.66b1
+opentelemetry-instrumentation-fastapi==0.66b3
     # via agent-redteam-framework (pyproject.toml)
-opentelemetry-instrumentation-httpx==0.66b1
+opentelemetry-instrumentation-httpx==0.66b3
     # via agent-redteam-framework (pyproject.toml)
-opentelemetry-instrumentation-redis==0.66b1
+opentelemetry-instrumentation-redis==0.66b3
     # via agent-redteam-framework (pyproject.toml)
-opentelemetry-instrumentation-sqlalchemy==0.66b1
+opentelemetry-instrumentation-sqlalchemy==0.66b3
     # via agent-redteam-framework (pyproject.toml)
 opentelemetry-proto==1.45.1
     # via
     #   opentelemetry-exporter-otlp-proto-common
     #   opentelemetry-exporter-otlp-proto-grpc
     #   opentelemetry-exporter-otlp-proto-http
-opentelemetry-sdk==1.45.1
+opentelemetry-sdk==1.45.3
     # via
     #   agent-redteam-framework (pyproject.toml)
     #   chromadb
     #   opentelemetry-exporter-otlp-common
     #   opentelemetry-exporter-otlp-proto-grpc
     #   opentelemetry-exporter-otlp-proto-http
-opentelemetry-semantic-conventions==0.66b1
+opentelemetry-semantic-conventions==0.66b3
     # via
     #   opentelemetry-instrumentation
     #   opentelemetry-instrumentation-asgi
@@ -317,7 +317,7 @@ opentelemetry-semantic-conventions==0.66b1
     #   opentelemetry-instrumentation-redis
     #   opentelemetry-instrumentation-sqlalchemy
     #   opentelemetry-sdk
-opentelemetry-util-http==0.66b1
+opentelemetry-util-http==0.66b3
     # via
     #   opentelemetry-instrumentation-asgi
     #   opentelemetry-instrumentation-fastapi
@@ -356,7 +356,7 @@ protobuf==7.36.2
     #   googleapis-common-protos
     #   onnxruntime
     #   opentelemetry-proto
-pyasn1==0.6.4
+pyasn1==0.6.5
     # via
     #   python-jose
     #   rsa
